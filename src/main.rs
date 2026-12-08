@@ -111,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
                 },
             ));
     if let Some(auth) = auth {
-        let identity = auth.clone();
+        let identity = auth;
         router = router
             .layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -128,8 +128,7 @@ async fn main() -> anyhow::Result<()> {
                         next.run(req).await
                     }
                 },
-            ))
-            .merge(auth::routes(auth));
+            ));
     }
     if let Some(transfers) = transfers {
         transfers.start_cleanup(cancellation.child_token());
