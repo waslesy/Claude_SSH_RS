@@ -2,25 +2,17 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fmt::Write as _,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use axum::{
-    Form, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse, Response},
-    routing::get,
-};
+use axum::http::StatusCode;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
 const STEP_SECS: u64 = 30;
-const PENDING: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(300);
 const HARD: Duration = Duration::from_secs(1800);
 const MAX_WINDOWS: usize = 32;
@@ -54,11 +46,8 @@ struct Store {
     failures: VecDeque<Instant>,
 }
 struct Window {
-    browser_key: Option<String>,
     host: String,
-    summary: String,
-    pending_until: Instant,
-    active: Option<Active>,
+    active: Active,
 }
 struct Active {
     idle_until: Instant,
@@ -77,9 +66,7 @@ impl Active {
 }
 impl Window {
     fn expiry(&self) -> Instant {
-        self.active
-            .as_ref()
-            .map_or(self.pending_until, Active::expires)
+        self.active.expires()
     }
 }
 fn counter() -> u64 {
@@ -218,37 +205,33 @@ impl Auth {
             }),
         }
     }
-    pub fn request(
+    pub fn open_window(
         &self,
         host: String,
         summary: String,
+        code: &str,
     ) -> Result<serde_json::Value, &'static str> {
         if summary.trim().is_empty() || summary.len() > 512 || summary.chars().any(char::is_control)
         {
             return Err("请提供 1–512 字节、不含控制字符的动作与回退摘要");
         }
         let id = pending_id()?;
-        let key = pending_id()?;
         let mut store = self.store.lock().unwrap();
         let now = Instant::now();
         store.prune(now);
         if store.windows.len() >= MAX_WINDOWS {
             return Err("授权窗口已达上限，请先关闭不再使用的窗口");
         }
-        tracing::info!(%host, "red window requested");
-        store.windows.insert(
-            id.clone(),
-            Window {
-                browser_key: Some(key.clone()),
-                host,
-                summary,
-                pending_until: now + PENDING,
-                active: None,
-            },
-        );
-        Ok(
-            serde_json::json!({"state":"pending", "window_id":id, "url":format!("{}/approve/{key}", self.origin), "request_ttl_seconds":PENDING.as_secs()}),
-        )
+        store.consume(&self.secret, now, counter(), code).map_err(|status| {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                "totp_rate_limited"
+            } else {
+                "totp_rejected"
+            }
+        })?;
+        tracing::info!(%host, "red window approved");
+        store.windows.insert(id.clone(), Window { host, active: Active::new(now) });
+        Ok(serde_json::json!({"state":"active","window_id":id,"remaining_seconds":IDLE.as_secs(),"remaining_ms":IDLE.as_millis()}))
     }
     pub fn status(&self, id: &str) -> serde_json::Value {
         self.status_at(id, Instant::now)
@@ -260,8 +243,10 @@ impl Auth {
         let Some(w) = store.windows.get(id) else {
             return serde_json::json!({"state":"closed_or_expired"});
         };
-        serde_json::json!({"state": if w.active.is_some() {"active"} else {"pending"}, "host":w.host,
-            "remaining_ms":w.expiry().duration_since(now).as_millis()})
+        let remaining = w.expiry().duration_since(now);
+        serde_json::json!({"state": "active", "host":w.host,
+            "remaining_seconds":remaining.as_nanos().div_ceil(1_000_000_000) as u64,
+            "remaining_ms":remaining.as_millis()})
     }
     pub fn close(&self, id: &str) {
         if let Some(w) = self.store.lock().unwrap().windows.remove(id) {
@@ -274,7 +259,7 @@ impl Auth {
         store
             .windows
             .get(id)
-            .is_some_and(|w| w.host == host && w.active.is_some())
+            .is_some_and(|w| w.host == host)
     }
     /// Check again at dispatch; an error from the launcher does not refresh the window.
     pub fn dispatch<T>(
@@ -326,7 +311,7 @@ impl Auth {
             .windows
             .get_mut(id)
             .filter(|w| w.host == host)
-            .and_then(|w| w.active.as_mut())
+            .map(|w| &mut w.active)
             .ok_or("red_window_required")?;
         let task = launch().map_err(|_| "ssh_launch_failed")?;
         active.idle_until = (now + IDLE).min(active.hard_until);
@@ -342,108 +327,28 @@ impl Auth {
             .unwrap()
             .consume(&self.secret, Instant::now(), counter(), code)
     }
-    fn approve(&self, key: &str, code: &str) -> Result<(), StatusCode> {
-        let mut store = self.store.lock().unwrap();
-        let now = Instant::now();
-        store.prune(now);
-        let id = store
-            .windows
-            .iter()
-            .find(|(_, w)| w.browser_key.as_deref() == Some(key))
-            .map(|(id, _)| id.clone())
-            .ok_or(StatusCode::NOT_FOUND)?;
-        store.consume(&self.secret, now, counter(), code)?;
-        let w = store.windows.get_mut(&id).unwrap();
-        w.browser_key = None;
-        w.active = Some(Active::new(now));
-        tracing::info!(host = %w.host, "red window approved");
-        Ok(())
-    }
-}
-
-pub fn routes(auth: std::sync::Arc<Auth>) -> Router {
-    Router::new()
-        .route("/approve/{key}", get(form).post(submit))
-        .layer(DefaultBodyLimit::max(1024))
-        .with_state(auth)
-}
-
-async fn form(State(auth): State<std::sync::Arc<Auth>>, Path(key): Path<String>) -> Response {
-    let mut store = auth.store.lock().unwrap();
-    store.prune(Instant::now());
-    let window = store
-        .windows
-        .values()
-        .find(|w| w.browser_key.as_deref() == Some(&key));
-    match window {
-        Some(w) => {
-            let mut body = String::from("<h1>确认 SSH 红灯窗口</h1><p>主机：");
-            escape(&w.host, &mut body);
-            body.push_str("</p><p>动作与回退：");
-            escape(&w.summary, &mut body);
-            body.push_str(r#"</p><form method="post"><label>六位动态码 <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><p>空闲 5 分钟关闭，开窗后最多 30 分钟。</p><button>确认开窗</button></form><p>确认只开窗，不执行任何历史请求。</p>"#);
-            html(StatusCode::OK, &body)
-        }
-        None => html(StatusCode::NOT_FOUND, "链接已失效。"),
-    }
-}
-#[derive(serde::Deserialize)]
-struct Approval {
-    code: String,
-}
-async fn submit(
-    State(auth): State<std::sync::Arc<Auth>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    Form(f): Form<Approval>,
-) -> Response {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin.as_str()) {
-        return html(StatusCode::FORBIDDEN, "来源不匹配，请从原链接打开。 ");
-    }
-    match auth.approve(&key, f.code.trim()) {
-        Ok(()) => html(StatusCode::OK, "红灯窗口已开启，请回到原对话。"),
-        Err(StatusCode::FORBIDDEN) => html(
-            StatusCode::FORBIDDEN,
-            "动态码不正确、已过期或已用过。请确认验证器里选的是本候选条目（不是生产条目），等下一枚码再试。",
-        ),
-        Err(StatusCode::TOO_MANY_REQUESTS) => html(
-            StatusCode::TOO_MANY_REQUESTS,
-            "动态码错误次数过多，请等满一分钟后重试。",
-        ),
-        Err(_) => html(
-            StatusCode::NOT_FOUND,
-            "审批链接已失效，请回到原对话重新申请。",
-        ),
-    }
-}
-fn html(status: StatusCode, body: &str) -> Response {
-    (
-        status,
-        [("cache-control", "no-store"), ("referrer-policy", "same-origin"),
-         ("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
-         ("x-content-type-options", "nosniff")],
-        Html(format!("<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Claude-SSH 授权</title><body>{body}</body></html>")),
-    ).into_response()
-}
-fn escape(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => {
-                let _ = out.write_char(c);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const KEY: &[u8] = b"12345678901234567890";
+
+    #[test]
+    fn direct_verification_opens_only_one_host_window() {
+        let a = Auth::from_secret("owner".into(), String::new(), KEY.to_vec(), 0);
+        let code = format!("{:06}", code_for(KEY, counter()));
+        let open = |code: &str| a.open_window("host".into(), "test".into(), code);
+        assert!(open("invalid").is_err());
+        assert!(a.store.lock().unwrap().windows.is_empty());
+        let result = open(&code).unwrap();
+        let id = result["window_id"].as_str().unwrap();
+        assert_eq!(result["state"], "active");
+        assert!(a.is_active(id, "host"));
+        assert!(!a.is_active(id, "other"));
+        assert!(open(&code).is_err());
+        assert_eq!(a.store.lock().unwrap().windows.len(), 1);
+    }
 
     #[test]
     fn rfc6238_sha1_vector_and_startup_replay_floor() {
@@ -514,11 +419,8 @@ mod tests {
             a.store.lock().unwrap().windows.insert(
                 "id".into(),
                 Window {
-                    browser_key: None,
                     host: "local".into(),
-                    summary: String::new(),
-                    pending_until: now,
-                    active: Some(Active::new(now)),
+                    active: Active::new(now),
                 },
             );
         };
@@ -537,6 +439,7 @@ mod tests {
         install();
         assert_eq!(dispatch(240, "local"), Ok(()));
         let status = |sec| a.status_at("id", || now + Duration::from_secs(sec));
+        assert_eq!(status(480)["remaining_seconds"], 60);
         assert_eq!(status(480)["remaining_ms"], 60_000);
         assert_eq!(status(539)["remaining_ms"], 1_000);
         std::thread::scope(|s| {
