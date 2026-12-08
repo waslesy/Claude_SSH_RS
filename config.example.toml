@@ -1,0 +1,28 @@
+# Claude-SSH 配置示例。复制为 config.toml，或让 CLAUDE_SSH_CONFIG 指向它。
+listen = "127.0.0.1:8810"
+
+# 开启红窗需配置此表；网关须先验证客户端凭证，再覆盖 X-Claude-SSH-Principal。
+# [auth]
+# principal = "owner"
+# public_origin = "https://ssh.example.invalid"
+# totp_secret_file = "/absolute/path/totp.base32"  # 普通文件，0600；不是动态码
+
+[[hosts]]
+alias = "bench-alpha"
+
+[[hosts]]
+alias = "bench-beta"
+
+[[hosts]]
+alias = "bench-gamma"
+
+# 如需启用 run，将 run_enabled = true 写在对应 [[hosts]] 中、[hosts.ssh] 前。
+# 可选：紧接对应的 [[hosts]] 增加下列子表；不要复制占位凭据。
+# [hosts.ssh]
+# address = "127.0.0.1"
+# port = 2222
+# user = "readonly"
+# identity_file = "/absolute/path/test-key"
+# known_hosts_file = "/absolute/path/verified-known-hosts"
+
+# In the desired [hosts.ssh] table: persistent_reader = "auto"
