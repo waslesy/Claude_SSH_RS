@@ -223,29 +223,49 @@ impl Auth {
         host: String,
         summary: String,
     ) -> Result<serde_json::Value, &'static str> {
+        self.open_window(host, summary, None)
+    }
+    pub fn open_window(
+        &self,
+        host: String,
+        summary: String,
+        code: Option<&str>,
+    ) -> Result<serde_json::Value, &'static str> {
         if summary.trim().is_empty() || summary.len() > 512 || summary.chars().any(char::is_control)
         {
             return Err("请提供 1–512 字节、不含控制字符的动作与回退摘要");
         }
         let id = pending_id()?;
-        let key = pending_id()?;
+        let key = if code.is_none() { Some(pending_id()?) } else { None };
         let mut store = self.store.lock().unwrap();
         let now = Instant::now();
         store.prune(now);
         if store.windows.len() >= MAX_WINDOWS {
             return Err("授权窗口已达上限，请先关闭不再使用的窗口");
         }
-        tracing::info!(%host, "red window requested");
+        let active = if let Some(code) = code {
+            store.consume(&self.secret, now, counter(), code).map_err(|status| {
+                if status == StatusCode::TOO_MANY_REQUESTS { "totp_rate_limited" } else { "totp_rejected" }
+            })?;
+            tracing::info!(%host, "red window approved");
+            Some(Active::new(now))
+        } else {
+            tracing::info!(%host, "red window requested");
+            None
+        };
         store.windows.insert(
             id.clone(),
             Window {
-                browser_key: Some(key.clone()),
+                browser_key: key.clone(),
                 host,
                 summary,
                 pending_until: now + PENDING,
-                active: None,
+                active,
             },
         );
+        let Some(key) = key else {
+            return Ok(serde_json::json!({"state":"active","window_id":id,"remaining_ms":IDLE.as_millis()}));
+        };
         Ok(
             serde_json::json!({"state":"pending", "window_id":id, "url":format!("{}/approve/{key}", self.origin), "request_ttl_seconds":PENDING.as_secs()}),
         )
