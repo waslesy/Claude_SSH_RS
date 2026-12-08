@@ -193,7 +193,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。red 执行前先查该主机 totp status，网关自动用窗。结果 unknown 时先核实远端状态。"
+        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。Bash 专属语法用 red 的 argv 调 /bin/bash -c。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。red 执行前先查该主机 totp status，网关自动用窗。结果 unknown 时先核实远端状态。"
     )]
     async fn run(
         &self,
