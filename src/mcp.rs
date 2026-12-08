@@ -193,7 +193,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在明确启用的主机执行有 CPU、RAM 和时限约束的任务。green 脚本使用 language=python/js/shell 和 source，获准日志位于 /logs。也可传字面量 argv。unknown 不等于成功，先核实实际状态，勿自动重试。"
+        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。red 执行前先查该主机 totp status，网关自动用窗。结果 unknown 时先核实远端状态。"
     )]
     async fn run(
         &self,
@@ -230,7 +230,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "仅本机 stdio。TOTP 验证后将白名单内的远端普通文件保存到 localPath，已有文件不会覆盖。"
+        description = "仅本地 STDIO。用 host、remotePath、localPath 和用户提供的 TOTP code，将白名单远端文件存到 MCP 进程所在机器；目标文件须尚不存在。云端部署给用户设备下载时用 transfer。"
     )]
     async fn download(
         &self,
@@ -248,7 +248,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "签发一次性的设备文件上传或下载链接。返回待兑换链接和密码，不代表文件已传输。"
+        description = "HTTP 文件传输。传 host、远端白名单 path 和 direction。upload 让用户选设备上的文件上传；download 让用户把远端文件下载到设备。把返回的链接和临时密码交给用户，用户在网页输入密码和当前 TOTP 兑换。签发链接后传输尚待用户完成。"
     )]
     async fn transfer(
         &self,
@@ -262,7 +262,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "按 host 验码、查询或关闭红窗。已有红窗时直接操作，网关自动使用。状态不明先用 status 查询。缺窗或过期时，说明主机、动作与回退，用 verify 提交 host、summary 和用户提供的 6 位 code。"
+        description = "红操作前先按 host 查 status。active 且 remaining_seconds 足够启动就直接执行；无窗、过期或来不及启动时，说明动作与回退，再用 verify 传 host、summary、用户提供的 6 位 code。红操作实际启动时续期 300 秒，自开窗起最多 1800 秒。close 按 host 关窗。"
     )]
     async fn totp(
         &self,
@@ -301,7 +301,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "仅编辑主机配置 editable_files 明确许可的普通文件；网关自动使用该主机的有效红窗。sha256 为当前文件内容摘要，old 必须唯一。"
+        description = "按 host 编辑 editable_files 中允许的文件。sha256 为当前文件摘要，old 须唯一。先查该主机 totp status，窗口够启动就直接编辑，网关自动用窗。"
     )]
     async fn edit_file(
         &self,
@@ -464,7 +464,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH：列出、搜索、读取；只在显式许可的路径编辑。网关按主机自动使用有效红窗，按 remaining_seconds 读取剩余秒数；受保护操作实际启动后续期至 300 秒，开窗满 1800 秒到期。普通读取、状态查询不续期。状态不明用 host 查 totp status，缺窗或过期才请用户提供新码。")
+            .with_instructions("Claude-SSH：绿操作直接执行。每次红操作前先按 host 查 totp status；剩余秒数够本次操作启动就直接执行，否则请用户给码并 verify。网关按主机自动用窗。")
     }
 }
 
