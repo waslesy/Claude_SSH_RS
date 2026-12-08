@@ -1,0 +1,816 @@
+use crate::{
+    auth::{Auth, pending_id},
+    config::{Config, SshConfig},
+    pool::Pool,
+    ssh,
+};
+use axum::{
+    Form, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode as S, header},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+use data_encoding::BASE64URL_NOPAD;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::time::timeout;
+
+const BLOCK: usize = 65536;
+const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
+const PENDING: Duration = Duration::from_secs(600);
+const SESSION: Duration = Duration::from_secs(3600);
+#[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Upload,
+    Download,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    host: String,
+    path: String,
+    direction: Direction,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalDownload {
+    host: String,
+    remote_path: String,
+    local_path: std::path::PathBuf,
+    code: String,
+}
+
+struct Ticket {
+    host: String,
+    ssh: SshConfig,
+    path: String,
+    dir: Direction,
+    gate: Arc<AsyncMutex<Grant>>,
+}
+struct Grant {
+    deadline: Instant,
+    password: String,
+    failures: u8,
+    cookie: Option<String>,
+    upload: Option<(u64, String)>,
+    completion: Completion,
+}
+#[derive(PartialEq, Eq)]
+enum Completion {
+    Pending,
+    Published, // Gateway recorded success; remote receipt cleanup is pending.
+    Done,
+}
+pub struct Transfers {
+    auth: Arc<Auth>,
+    config: Arc<Config>,
+    pool: Arc<Pool>,
+    entries: Mutex<HashMap<String, Arc<Ticket>>>,
+    slots: Arc<Semaphore>,
+}
+impl Transfers {
+    pub fn new(auth: Arc<Auth>, config: Arc<Config>, pool: Arc<Pool>) -> Self {
+        Self {
+            auth,
+            config,
+            pool,
+            entries: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(2)),
+        }
+    }
+    pub fn issue(&self, q: Request) -> Result<Value, String> {
+        let ssh = self.allowed_path(&q.host, &q.path, q.direction)?.clone();
+        let key = pending_id()?;
+        let mut pw = [0; 16];
+        getrandom::fill(&mut pw).map_err(|_| "无法生成传输密码")?;
+        let password = BASE64URL_NOPAD.encode(&pw);
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= 32 {
+            return Err("临时链接已达上限".into());
+        }
+        entries.insert(
+            key.clone(),
+            Arc::new(Ticket {
+                host: q.host,
+                ssh,
+                path: q.path,
+                dir: q.direction,
+                gate: Arc::new(AsyncMutex::new(Grant {
+                    deadline: Instant::now() + PENDING,
+                    password: password.clone(),
+                    failures: 0,
+                    cookie: None,
+                    upload: None,
+                    completion: Completion::Pending,
+                })),
+            }),
+        );
+        Ok(
+            json!({"state":"pending","url":format!("{}/file/{key}/", self.auth.origin()),"password":password,"request_ttl_seconds":600}),
+        )
+    }
+    fn allowed_path(
+        &self,
+        host: &str,
+        path: &str,
+        direction: Direction,
+    ) -> Result<&SshConfig, String> {
+        if !path.starts_with('/')
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path[1..]
+                .split('/')
+                .any(|x| x.is_empty() || x == "." || x == "..")
+        {
+            return Err("需要规范的远端绝对文件路径".into());
+        }
+        let h = self
+            .config
+            .hosts
+            .iter()
+            .find(|h| h.alias == host)
+            .ok_or("未知主机别名")?;
+        let ssh = h.ssh.as_ref().ok_or("未配置 SSH")?;
+        let allowed = if direction == Direction::Upload {
+            &h.upload_files
+        } else {
+            &h.download_files
+        };
+        if !allowed.iter().any(|allowed| allowed == path) {
+            return Err("该路径未获配置的传输许可".into());
+        }
+        Ok(ssh)
+    }
+
+    pub async fn save_local(&self, q: LocalDownload) -> Result<Value, String> {
+        use sha2::{Digest, Sha256};
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let cfg = self.allowed_path(&q.host, &q.remote_path, Direction::Download)?;
+        let parent = q
+            .local_path
+            .parent()
+            .filter(|_| q.local_path.is_absolute() && q.local_path.file_name().is_some())
+            .ok_or("需要本机绝对文件路径")?;
+        if q.local_path.symlink_metadata().is_ok() {
+            return Err("本机目标已存在".into());
+        }
+        let _slot = self.slots.try_acquire().map_err(|_| "传输繁忙")?;
+        self.auth
+            .consume_code(q.code.trim())
+            .map_err(|_| "TOTP 无效、已使用或尝试过多")?;
+        let mut source = Source::open(&self.pool, &q.host, cfg, &q.remote_path)
+            .await
+            .map_err(|_| "远端源不可用")?;
+        let stage = parent.join(format!(".claude-download-{}.part", pending_id()?));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stage)
+            .map_err(|e| format!("创建本机临时文件失败: {e}"))?;
+        struct RemoveStage(std::path::PathBuf);
+        impl Drop for RemoveStage {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let stage = RemoveStage(stage);
+        let total = source.total;
+        source.range(0, total).await.map_err(|_| "无法启动下载")?;
+        let mut left = total;
+        let mut hash = Sha256::new();
+        while left > 0 {
+            let bytes = source
+                .block(&mut left)
+                .await
+                .map_err(|_| "远端文件变化或下载中断")?;
+            file.write_all(&bytes)
+                .map_err(|e| format!("写入本机文件失败: {e}"))?;
+            hash.update(&bytes);
+        }
+        if total == 0 {
+            source.finish().await.map_err(|_| "远端未确认空文件")?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("同步本机文件失败: {e}"))?;
+        std::fs::hard_link(&stage.0, &q.local_path)
+            .map_err(|e| format!("发布本机文件失败: {e}"))?;
+        Ok(
+            json!({"state":"done", "bytes":total, "sha256":data_encoding::HEXLOWER.encode(&hash.finalize()), "localPath":q.local_path}),
+        )
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<Ticket>> {
+        self.entries.lock().unwrap().get(key).cloned()
+    }
+    async fn remote(&self, t: &Ticket, key: &str, request: Chunk<'_>) -> Result<Value, String> {
+        let (op, input) = match request {
+            Chunk::Status => ("status".into(), None),
+            Chunk::Clean => ("clean".into(), None),
+            Chunk::Put(offset, total, bytes) => (format!("put {offset} {total}"), Some(bytes)),
+        };
+        let cmd = format!(
+            "/usr/bin/python3 -I -c {} {} {} {op}",
+            ssh::quote(include_str!("transfer.py")),
+            ssh::quote(&t.path),
+            ssh::quote(key)
+        );
+        let bytes = ssh::exchange(&self.pool, &t.host, &t.ssh, cmd, input, 100_000).await?;
+        serde_json::from_slice(&bytes).map_err(|_| "远端未确认传输状态".into())
+    }
+    async fn clean(&self, t: &Ticket, key: &str) -> bool {
+        self.remote(t, key, Chunk::Clean)
+            .await
+            .is_ok_and(|v| v["done"] == true)
+    }
+    async fn confirm(&self, t: &Ticket, key: &str, g: &mut Grant) {
+        g.completion = Completion::Published;
+        if self.clean(t, key).await {
+            g.completion = Completion::Done;
+        }
+    }
+    pub fn start_cleanup(self: &Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(30));
+            let mut backlog = VecDeque::new();
+            loop {
+                tokio::select! { _ = cancel.cancelled() => break, _ = timer.tick() => {} }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = state.cleanup_tick(&mut backlog, Instant::now()) => {},
+                }
+            }
+        });
+    }
+    async fn cleanup_tick(&self, backlog: &mut VecDeque<(String, Arc<Ticket>)>, now: Instant) {
+        let entries: Vec<_> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, t)| (k.clone(), t.clone()))
+            .collect();
+        for (key, t) in entries {
+            let Ok(g) = t.gate.try_lock() else { continue };
+            if g.deadline > now {
+                continue;
+            }
+            self.entries.lock().unwrap().remove(&key);
+            if g.upload.is_some() && g.completion != Completion::Done {
+                drop(g);
+                if backlog.len() == 128 {
+                    backlog.pop_front();
+                    tracing::warn!(
+                        "expired upload cleanup backlog full; remote residue may remain"
+                    );
+                }
+                backlog.push_back((key, t));
+            }
+        }
+        if let Ok(_slot) = self.slots.try_acquire()
+            && let Some((key, ticket)) = backlog.pop_front()
+            && !self.clean(&ticket, &key).await
+        {
+            backlog.push_back((key, ticket));
+        }
+    }
+}
+enum Chunk<'a> {
+    Status,
+    Clean,
+    Put(u64, u64, &'a [u8]),
+}
+fn cookie_ok(headers: &HeaderMap, g: &Grant) -> bool {
+    g.deadline > Instant::now()
+        && g.cookie.as_ref().is_some_and(|cookie| {
+            headers
+                .get(header::COOKIE)
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(';').any(|p| {
+                        p.trim()
+                            .strip_prefix("claude_transfer=")
+                            .is_some_and(|v| bool::from(v.as_bytes().ct_eq(cookie.as_bytes())))
+                    })
+                })
+        })
+}
+fn guarded(response: Response) -> Response {
+    let mut r = response;
+    for (key, val) in [
+        ("cache-control", "no-store"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        (
+            "content-security-policy",
+            "default-src 'none'; connect-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    ] {
+        r.headers_mut().insert(
+            header::HeaderName::from_static(key),
+            header::HeaderValue::from_static(val),
+        );
+    }
+    r
+}
+fn page(status: S, body: &str) -> Response {
+    guarded((status, Html(format!("<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Claude-SSH 文件传输</title><body>{body}</body></html>"))).into_response())
+}
+fn api(status: S, value: Value) -> Response {
+    guarded((status, axum::Json(value)).into_response())
+}
+fn same_origin(h: &HeaderMap, state: &Transfers) -> bool {
+    h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(state.auth.origin())
+}
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+async fn view(
+    State(state): State<Arc<Transfers>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(t) = state.get(&key) else {
+        return page(S::NOT_FOUND, "链接已失效");
+    };
+    let g = t.gate.lock().await;
+    if g.deadline <= Instant::now() {
+        return page(S::NOT_FOUND, "链接已失效");
+    }
+    let action = if t.dir == Direction::Upload {
+        "上传"
+    } else {
+        "下载"
+    };
+    let head = format!(
+        "<h1>设备文件{action}</h1><p>主机：{}<br>文件：{}</p>",
+        escape(&t.host),
+        escape(&t.path)
+    );
+    let body = if cookie_ok(&headers, &g) {
+        if t.dir == Direction::Download {
+            "<p><a href='data' download>下载文件</a></p>"
+        } else {
+            "<p>中断后在同一个浏览器重新选择原文件，可继续上传。</p><input id='file' type=file><button id='send'>开始或继续</button><p id='result'></p><script src='../upload.js' defer></script>"
+        }
+    } else if g.cookie.is_none() && g.failures < 5 {
+        "<form method=post><p><label>临时密码 <input name=password type=password required></label></p><p><label>六位动态码 <input name=code inputmode=numeric maxlength=6 pattern='[0-9]{6}' autocomplete=one-time-code required></label></p><button>确认传输</button></form>"
+    } else {
+        return page(S::NOT_FOUND, "链接已兑换或失效");
+    };
+    page(S::OK, &format!("{head}{body}"))
+}
+#[derive(Deserialize)]
+struct Redeem {
+    password: String,
+    code: String,
+}
+async fn redeem(
+    State(state): State<Arc<Transfers>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<Redeem>,
+) -> Response {
+    if !same_origin(&headers, &state) {
+        return page(S::FORBIDDEN, "来源不匹配");
+    }
+    let Some(t) = state.get(&key) else {
+        return page(S::NOT_FOUND, "链接已失效");
+    };
+    let mut g = t.gate.lock().await;
+    if g.deadline <= Instant::now() || g.cookie.is_some() || g.failures >= 5 {
+        return page(S::NOT_FOUND, "链接已失效");
+    }
+    let pw_ok = bool::from(form.password.trim().as_bytes().ct_eq(g.password.as_bytes()));
+    if !pw_ok {
+        g.failures += 1;
+        return page(S::FORBIDDEN, "密码或动态码无效");
+    }
+    match state.auth.consume_code(form.code.trim()) {
+        Ok(()) => {}
+        Err(status) => {
+            if status != S::TOO_MANY_REQUESTS {
+                g.failures += 1;
+            }
+            return page(status, "密码或动态码无效，或验证暂时限速");
+        }
+    }
+    let Ok(token) = pending_id() else {
+        return page(S::INTERNAL_SERVER_ERROR, "生成会话失败");
+    };
+    g.cookie = Some(token.clone());
+    g.password.clear();
+    g.deadline = Instant::now() + SESSION;
+    let secure = if state.auth.origin().starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    guarded((S::SEE_OTHER, [(header::LOCATION,format!("/file/{key}/")),(header::SET_COOKIE,format!("claude_transfer={token}; HttpOnly; SameSite=Strict; Max-Age={}; Path=/file/{key}/{secure}",SESSION.as_secs()))]).into_response())
+}
+fn get_u64(headers: &HeaderMap, k: &str) -> Option<u64> {
+    headers.get(k)?.to_str().ok()?.parse().ok()
+}
+async fn info(
+    State(state): State<Arc<Transfers>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(t) = state.get(&key) else {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    };
+    let mut g = t.gate.lock().await;
+    if !cookie_ok(&headers, &g) || t.dir != Direction::Upload {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    }
+    let Some((total, identity)) = &g.upload else {
+        return api(S::OK, json!({"offset":0}));
+    };
+    if g.completion != Completion::Pending {
+        return api(S::OK, json!({"done":true,"identity":identity}));
+    }
+    let Ok(_slot) = state.slots.try_acquire() else {
+        return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
+    };
+    match state.remote(&t, &key, Chunk::Status).await {
+        Ok(v)
+            if v["done"] == true
+                && (v.get("offset").is_none() || v["offset"].as_u64() == Some(*total)) =>
+        {
+            let response = api(S::OK, json!({"done":true,"identity":identity}));
+            state.confirm(&t, &key, &mut g).await;
+            response
+        }
+        Ok(v) if v.get("done").is_none() && v["offset"].is_u64() => api(S::OK, v),
+        _ => api(S::BAD_GATEWAY, json!({"error":"unknown"})),
+    }
+}
+async fn put(
+    State(state): State<Arc<Transfers>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !same_origin(&headers, &state) {
+        return api(S::FORBIDDEN, json!({"error":"origin"}));
+    }
+    let (Some(offset), Some(total), Some(identity)) = (
+        get_u64(&headers, "upload-offset"),
+        get_u64(&headers, "upload-length"),
+        headers.get("upload-identity").and_then(|v| v.to_str().ok()),
+    ) else {
+        return api(S::BAD_REQUEST, json!({"error":"missing_headers"}));
+    };
+    if identity.len() != 64
+        || !identity.bytes().all(|b| b.is_ascii_hexdigit())
+        || total > MAX_UPLOAD
+        || offset > total
+        || body.len() as u64 != (total - offset).min(BLOCK as u64)
+    {
+        return api(S::BAD_REQUEST, json!({"error":"invalid_chunk"}));
+    }
+    let Some(t) = state.get(&key) else {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    };
+    let Ok(mut g) = t.gate.try_lock() else {
+        return api(S::CONFLICT, json!({"error":"busy"}));
+    };
+    if !cookie_ok(&headers, &g) || t.dir != Direction::Upload {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    }
+    if g.upload
+        .as_ref()
+        .is_some_and(|(n, id)| *n != total || id != identity)
+    {
+        return api(S::CONFLICT, json!({"error":"different_file"}));
+    }
+    if g.upload.is_none() && offset != 0 {
+        return api(S::CONFLICT, json!({"error":"offset_conflict","offset":0}));
+    }
+    if g.completion != Completion::Pending {
+        return api(S::OK, json!({"done":true,"offset":total}));
+    }
+    let Ok(_slot) = state.slots.try_acquire() else {
+        return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
+    };
+    g.upload.get_or_insert_with(|| (total, identity.into()));
+    match state
+        .remote(&t, &key, Chunk::Put(offset, total, &body))
+        .await
+    {
+        Ok(v) if v["done"] == true => {
+            state.confirm(&t, &key, &mut g).await;
+            api(S::OK, v)
+        }
+        Ok(v) if v.get("error").is_none() && v["offset"].is_u64() => api(S::OK, v),
+        Ok(v)
+            if matches!(
+                v["error"].as_str(),
+                Some("offset_conflict" | "destination_exists")
+            ) =>
+        {
+            api(S::CONFLICT, v)
+        }
+        _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
+    }
+}
+async fn download(
+    State(state): State<Arc<Transfers>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(t) = state.get(&key) else {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    };
+    let Ok(g) = t.gate.clone().try_lock_owned() else {
+        return api(S::CONFLICT, json!({"error":"busy"}));
+    };
+    if !cookie_ok(&headers, &g) || t.dir != Direction::Download {
+        return api(S::NOT_FOUND, json!({"error":"expired"}));
+    }
+    let Ok(slot) = state.slots.clone().try_acquire_owned() else {
+        return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
+    };
+    let Ok(mut source) = Source::open(&state.pool, &t.host, &t.ssh, &t.path).await else {
+        return api(S::BAD_GATEWAY, json!({"error":"source_unavailable"}));
+    };
+    let total = source.total;
+    let etag = format!("\"{}\"", source.version);
+    let range = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
+    let valid_match =
+        headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()) == Some(etag.as_str());
+    let mut start = 0;
+    let mut end = total;
+    let mut status = S::OK;
+    if let Some(range) = range.filter(|_| valid_match) {
+        let parsed = range
+            .strip_prefix("bytes=")
+            .and_then(|x| x.split_once('-'))
+            .and_then(|(a, b)| {
+                let a = a.parse::<u64>().ok()?;
+                let b = if b.is_empty() {
+                    total
+                } else {
+                    b.parse::<u64>().ok()?.saturating_add(1).min(total)
+                };
+                (a < b).then_some((a, b))
+            });
+        let Some((a, b)) = parsed else {
+            return guarded(
+                (
+                    S::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                )
+                    .into_response(),
+            );
+        };
+        start = a;
+        end = b;
+        status = S::PARTIAL_CONTENT;
+    }
+    let mut response = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!(
+                "attachment; filename*=UTF-8''{}",
+                encode_name(t.path.rsplit('/').next().unwrap_or("download"))
+            ),
+        )
+        .header(header::ETAG, etag)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, end - start);
+    if status == S::PARTIAL_CONTENT {
+        response = response.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{total}", end - 1),
+        );
+    }
+    if source.range(start, end).await.is_err() {
+        return api(S::BAD_GATEWAY, json!({"error":"source_unavailable"}));
+    }
+    if start == end {
+        return if source.finish().await.is_ok() {
+            guarded(response.body(Body::empty()).unwrap())
+        } else {
+            api(S::BAD_GATEWAY, json!({"error":"source_unavailable"}))
+        };
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let (_slot, _grant) = (slot, g);
+        let mut remaining = end - start;
+        while remaining > 0 {
+            let result = tokio::select! {
+                _ = tx.closed() => break,
+                result = source.block(&mut remaining) => result,
+            };
+            let failed = result.is_err();
+            if !matches!(timeout(ssh::IO_BUDGET, tx.send(result)).await, Ok(Ok(()))) || failed {
+                break;
+            }
+        }
+    });
+    let stream =
+        futures_util::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|b| (b, rx)) });
+    guarded(response.body(Body::from_stream(stream)).unwrap())
+}
+struct Source {
+    child: tokio::process::Child,
+    out: tokio::process::ChildStdout,
+    total: u64,
+    version: String,
+}
+
+impl Source {
+    async fn open(pool: &Pool, host: &str, cfg: &SshConfig, path: &str) -> std::io::Result<Self> {
+        let deadline = tokio::time::Instant::now() + ssh::IO_BUDGET;
+        let socket = pool
+            .socket(host, cfg, deadline)
+            .await
+            .map_err(std::io::Error::other)?;
+        let command = format!(
+            "/usr/bin/python3 -I -S -c {} {}",
+            ssh::quote(include_str!("download.py")),
+            ssh::quote(path)
+        );
+        let mut child = ssh::channel(socket, cfg, &command)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut out = child.stdout.take().unwrap();
+        let mut meta = [0; 256];
+        tokio::time::timeout_at(deadline, out.read_exact(&mut meta)).await??;
+        #[derive(Deserialize)]
+        struct Metadata {
+            total: u64,
+            version: String,
+        }
+        let Metadata { total, version } = serde_json::from_slice(&meta)?;
+        Ok(Self {
+            child,
+            out,
+            total,
+            version,
+        })
+    }
+    async fn range(&mut self, start: u64, end: u64) -> std::io::Result<()> {
+        let mut input = self.child.stdin.take().unwrap();
+        timeout(
+            ssh::IO_BUDGET,
+            input.write_all(format!("{start} {end}\n").as_bytes()),
+        )
+        .await?
+    }
+    async fn finish(&mut self) -> std::io::Result<()> {
+        if timeout(ssh::IO_BUDGET, self.child.wait()).await??.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("source changed or incomplete"))
+        }
+    }
+    async fn block(&mut self, remaining: &mut u64) -> std::io::Result<Bytes> {
+        let mut bytes = vec![0; (*remaining).min(BLOCK as u64) as usize];
+        timeout(ssh::IO_BUDGET, self.out.read_exact(&mut bytes)).await??;
+        *remaining -= bytes.len() as u64;
+        if *remaining == 0 {
+            self.finish().await?;
+        }
+        Ok(Bytes::from(bytes))
+    }
+}
+
+fn encode_name(name: &str) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            s.push(b as char)
+        } else {
+            write!(s, "%{b:02X}").unwrap();
+        }
+    }
+    s
+}
+async fn script() -> Response {
+    guarded(
+        (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            include_str!("upload.js"),
+        )
+            .into_response(),
+    )
+}
+pub fn routes(t: Arc<Transfers>) -> Router {
+    Router::new()
+        .route("/file/upload.js", get(script))
+        .route("/file/{key}/", get(view).post(redeem))
+        .route("/file/{key}/offset", get(info))
+        .route("/file/{key}/data", get(download).put(put))
+        .layer(DefaultBodyLimit::max(BLOCK))
+        .with_state(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_uploads_release_tickets_even_when_cleanup_fails() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [[hosts]]
+            alias = "offline"
+            upload_files = ["/target"]
+            [hosts.ssh]
+            address = "127.0.0.1"
+            port = 1
+            user = "fixture"
+            identity_file = "/nonexistent"
+            known_hosts_file = "/nonexistent"
+            [[hosts]]
+            alias = "good"
+            download_files = ["/source"]
+            [hosts.ssh]
+            address = "127.0.0.1"
+            port = 1
+            user = "fixture"
+            identity_file = "/nonexistent"
+            known_hosts_file = "/nonexistent"
+        "#,
+        )
+        .unwrap();
+        let seed_dir = std::env::temp_dir().join(pending_id().unwrap());
+        std::fs::create_dir(&seed_dir).unwrap();
+        let seed = seed_dir.join("seed");
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&seed)
+            .unwrap()
+            .write_all(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .unwrap();
+        let auth = Auth::new(&crate::auth::AuthConfig {
+            principal: "test".into(),
+            public_origin: "http://127.0.0.1".into(),
+            totp_secret_file: seed,
+        })
+        .unwrap();
+        std::fs::remove_dir_all(seed_dir).unwrap();
+        let pool = Arc::new(Pool::new(&cfg).unwrap());
+        let state = Transfers::new(Arc::new(auth), Arc::new(cfg), pool);
+        let good = || Request {
+            host: "good".into(),
+            path: "/source".into(),
+            direction: Direction::Download,
+        };
+        for _ in 0..32 {
+            state
+                .issue(Request {
+                    host: "offline".into(),
+                    path: "/target".into(),
+                    direction: Direction::Upload,
+                })
+                .unwrap();
+        }
+        assert!(state.issue(good()).is_err());
+        for t in state.entries.lock().unwrap().values() {
+            t.gate.try_lock().unwrap().upload = Some((65536, "test".into()));
+        }
+        let mut backlog = VecDeque::new();
+        state
+            .cleanup_tick(
+                &mut backlog,
+                Instant::now() + PENDING + Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(
+            backlog.len(),
+            32,
+            "offline cleanup must be retained for retry"
+        );
+        assert_eq!(state.slots.available_permits(), 2);
+        assert!(state.issue(good()).is_ok());
+    }
+}

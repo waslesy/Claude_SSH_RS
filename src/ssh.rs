@@ -1,0 +1,338 @@
+//! Fixed read-only SSH operation. No user-supplied command or shell source.
+use crate::config::SshConfig;
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+pub(crate) const IO_BUDGET: Duration = Duration::from_secs(10);
+const LIMIT: usize = 12 * 1024;
+const READER: &str = r#"import os, stat, sys
+try:
+    if not stat.S_ISREG(os.stat(sys.argv[1]).st_mode):
+        sys.exit(44)
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit(44)
+    with os.fdopen(fd, 'rb') as f:
+        f.seek(int(sys.argv[2]))
+        sys.stdout.buffer.write(f.read(int(sys.argv[3])+1))
+except FileNotFoundError:
+    sys.exit(40)
+except PermissionError:
+    sys.exit(41)
+except OSError:
+    sys.exit(42)
+"#;
+pub(crate) fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn validate(c: &SshConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        c.port != 0
+            && !c.user.is_empty()
+            && !c.user.starts_with('-')
+            && c.user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "无效 SSH 用户或端口"
+    );
+    for p in [&c.identity_file, &c.known_hosts_file] {
+        anyhow::ensure!(
+            p.is_absolute()
+                && p.to_str()
+                    .is_some_and(|s| s.chars().all(|c| !c.is_whitespace()
+                        && !c.is_control()
+                        && !matches!(c, '%' | '$' | '\\' | '\"' | '\''))),
+            "SSH 密钥和 known_hosts 必须使用不含空白或特殊字符的本机绝对路径"
+        );
+    }
+    Ok(())
+}
+async fn bounded(mut r: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut v = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(v);
+        }
+        let keep = n.min(limit - v.len());
+        v.extend_from_slice(&buf[..keep]);
+    }
+}
+
+pub async fn read(
+    pool: &crate::pool::Pool,
+    alias: &str,
+    c: &SshConfig,
+    path: &str,
+    offset: u64,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(String, bool), String> {
+    if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
+        return Err("需要有效的远端绝对路径".into());
+    }
+    if !c.identity_file.is_file() || !c.known_hosts_file.is_file() {
+        return Err("配置的 SSH 私钥或 known_hosts 文件不存在或不是普通文件".into());
+    }
+    if limit == 0 || limit > LIMIT || offset > i64::MAX as u64 {
+        return Err("无效的字节范围".into());
+    }
+    let mut bytes = if matches!(
+        c.persistent_reader,
+        crate::config::ReaderMode::Bool(true) | crate::config::ReaderMode::Auto
+    ) {
+        pool.readers(alias)?
+            .read(pool, alias, c, path, offset, limit, deadline)
+            .await?
+    } else {
+        let remote = format!(
+            "/usr/bin/python3 -I -S -c {} {} {} {}",
+            quote(READER),
+            quote(path),
+            offset,
+            limit
+        );
+        exchange_until(pool, alias, c, remote, None, limit + 1, deadline, None).await?
+    };
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, truncated)),
+        Err(e) if truncated && e.utf8_error().error_len().is_none() => {
+            let end = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(end);
+            Ok((String::from_utf8(bytes).unwrap(), true))
+        }
+        Err(_) => Err("文件不是有效的 UTF-8 文本".into()),
+    }
+}
+
+pub async fn exchange(
+    pool: &crate::pool::Pool,
+    alias: &str,
+    c: &SshConfig,
+    remote: String,
+    input: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    exchange_until(
+        pool,
+        alias,
+        c,
+        remote,
+        input,
+        limit,
+        tokio::time::Instant::now() + IO_BUDGET,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exchange_until(
+    pool: &crate::pool::Pool,
+    alias: &str,
+    c: &SshConfig,
+    remote: String,
+    input: Option<&[u8]>,
+    limit: usize,
+    deadline: tokio::time::Instant,
+    approval: Option<(&crate::auth::Auth, &str)>,
+) -> Result<Vec<u8>, String> {
+    let socket = pool.socket(alias, c, deadline).await?;
+    if tokio::time::Instant::now() >= deadline {
+        return Err("SSH 读取超时 (10s)".into());
+    }
+    let mut cmd = channel(socket, c, &remote);
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = match approval {
+        Some((auth, id)) => auth.dispatch(id, alias, || cmd.spawn())?,
+        None => cmd.spawn().map_err(|e| format!("无法启动 OpenSSH: {e}"))?,
+    };
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    let result = tokio::time::timeout_at(deadline, async {
+        let stdin = child.stdin.take();
+        let send = async {
+            if let Some(mut pipe) = stdin {
+                pipe.write_all(input.unwrap_or_default()).await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(child.wait(), bounded(out, limit), bounded(err, 4096), send)
+    })
+    .await;
+    let (status, bytes, stderr, ()) = match result {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("SSH 读取失败: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("SSH 读取超时 (10s)".into());
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        return Err(match status.code() {
+            Some(40) => "远端无此文件",
+            Some(41) => "远端文件无读取权限",
+            Some(42) => "远端文件读取失败",
+            Some(46) => "文件版本已变化，未修改",
+            Some(47) => "旧片段不唯一或未命中，未修改",
+            Some(45) => "远端搜索目录不存在",
+            Some(44) => "只支持读取普通文件",
+            Some(127) => "远端缺少 /usr/bin/python3",
+            Some(255)
+                if stderr.contains("Host key verification failed")
+                    || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") =>
+            {
+                "SSH 主机指纹校验失败"
+            }
+            Some(255) if stderr.contains("Permission denied") => {
+                "SSH 公钥认证失败（不回退到密码认证）"
+            }
+            _ => "SSH 连接或远端读取失败",
+        }
+        .into());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn channel(socket: &std::path::Path, c: &SshConfig, remote: &str) -> Command {
+    let mut cmd = ssh_command(c, socket, false);
+    cmd.arg(remote);
+    cmd
+}
+
+/// Master and channel must use the same identity, host pin, and destination.
+/// Only the master may connect; a missing mux socket must not open another connection.
+pub(crate) fn ssh_command(c: &SshConfig, socket: &std::path::Path, master: bool) -> Command {
+    let mut cmd = Command::new("/usr/bin/ssh");
+    cmd.args(["-F", "/dev/null", "-S"]).arg(socket);
+    if master {
+        cmd.args([
+            "-N",
+            "-M",
+            "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=2",
+        ]);
+    } else {
+        cmd.args(["-T", "-oControlMaster=no", "-oProxyCommand=/bin/false"]);
+    }
+    cmd.args([
+        "-oBatchMode=yes",
+        "-oIdentitiesOnly=yes",
+        "-oIdentityAgent=none",
+        "-oPreferredAuthentications=publickey",
+        "-oPasswordAuthentication=no",
+        "-oKbdInteractiveAuthentication=no",
+        "-oStrictHostKeyChecking=yes",
+        "-oGlobalKnownHostsFile=/dev/null",
+        "-oVerifyHostKeyDNS=no",
+        "-oUpdateHostKeys=no",
+        "-oConnectTimeout=5",
+        "-oConnectionAttempts=1",
+        "-oClearAllForwardings=yes",
+    ])
+    .arg(format!(
+        "-oUserKnownHostsFile={}",
+        c.known_hosts_file.display()
+    ))
+    .arg("-i")
+    .arg(&c.identity_file)
+    .arg("-p")
+    .arg(c.port.to_string())
+    .arg("-l")
+    .arg(&c.user)
+    .arg("--")
+    .arg(c.address.to_string())
+    .env("LC_ALL", "C")
+    .env_remove("SSH_AUTH_SOCK")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    cmd
+}
+pub async fn search(
+    pool: &crate::pool::Pool,
+    alias: &str,
+    c: &SshConfig,
+    path: &str,
+    mode: &str,
+    query: &str,
+) -> Result<serde_json::Value, String> {
+    if !path.starts_with('/')
+        || path.len() > 4096
+        || path.contains('\0')
+        || query.is_empty()
+        || query.len() > 512
+        || query.contains('\0')
+        || !matches!(mode, "name" | "content")
+    {
+        return Err("需要绝对目录、有效搜索模式和 1–512 字节查询".into());
+    }
+    let cmd = format!(
+        "/usr/bin/python3 -I -c {} {} {} {}",
+        quote(include_str!("search.py")),
+        quote(path),
+        quote(mode),
+        quote(query)
+    );
+    let bytes = exchange(pool, alias, c, cmd, None, LIMIT + 1).await?;
+    serde_json::from_slice(&bytes).map_err(|_| "远端搜索响应不是有效 JSON".into())
+}
+
+pub async fn edit(
+    pool: &crate::pool::Pool,
+    alias: &str,
+    c: &SshConfig,
+    req: &crate::mcp::EditRequest,
+    auth: &crate::auth::Auth,
+    window_id: &str,
+) -> Result<serde_json::Value, String> {
+    let old = &req.old;
+    let new = &req.new;
+    let digest = &req.sha256;
+    let path = &req.path;
+    if old.is_empty()
+        || old.len() + new.len() > 8192
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !path.starts_with('/')
+        || [path, old, new].iter().any(|s| s.contains('\0'))
+    {
+        return Err("无效编辑请求".into());
+    }
+    let cmd = format!(
+        "/usr/bin/python3 -I -c {} {} {} {} {}",
+        quote(include_str!("edit.py")),
+        quote(path),
+        quote(digest),
+        quote(old),
+        quote(new)
+    );
+    let bytes = exchange_until(
+        pool,
+        alias,
+        c,
+        cmd,
+        None,
+        LIMIT + 1,
+        tokio::time::Instant::now() + IO_BUDGET,
+        Some((auth, window_id)),
+    )
+    .await?;
+    serde_json::from_slice(&bytes).map_err(|_| "未确认编辑终态，请重新读取文件".into())
+}
