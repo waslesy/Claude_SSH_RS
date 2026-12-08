@@ -231,7 +231,7 @@ impl Auth {
         })?;
         tracing::info!(%host, "red window approved");
         store.windows.insert(id.clone(), Window { host, active: Active::new(now) });
-        Ok(serde_json::json!({"state":"active","window_id":id,"remaining_seconds":IDLE.as_secs(),"remaining_ms":IDLE.as_millis()}))
+        Ok(serde_json::json!({"state":"active","window_id":id,"remaining_seconds":IDLE.as_secs()}))
     }
     pub fn status(&self, id: &str) -> serde_json::Value {
         self.status_at(id, Instant::now)
@@ -245,8 +245,7 @@ impl Auth {
         };
         let remaining = w.expiry().duration_since(now);
         serde_json::json!({"state": "active", "host":w.host,
-            "remaining_seconds":remaining.as_nanos().div_ceil(1_000_000_000) as u64,
-            "remaining_ms":remaining.as_millis()})
+            "remaining_seconds":remaining.as_nanos().div_ceil(1_000_000_000) as u64})
     }
     pub fn close(&self, id: &str) {
         if let Some(w) = self.store.lock().unwrap().windows.remove(id) {
@@ -344,6 +343,7 @@ mod tests {
         let result = open(&code).unwrap();
         let id = result["window_id"].as_str().unwrap();
         assert_eq!(result["state"], "active");
+        assert_eq!(result["remaining_seconds"], 300);
         assert!(a.is_active(id, "host"));
         assert!(!a.is_active(id, "other"));
         assert!(open(&code).is_err());
@@ -440,8 +440,7 @@ mod tests {
         assert_eq!(dispatch(240, "local"), Ok(()));
         let status = |sec| a.status_at("id", || now + Duration::from_secs(sec));
         assert_eq!(status(480)["remaining_seconds"], 60);
-        assert_eq!(status(480)["remaining_ms"], 60_000);
-        assert_eq!(status(539)["remaining_ms"], 1_000);
+        assert_eq!(status(539)["remaining_seconds"], 1);
         std::thread::scope(|s| {
             let first = s.spawn(|| dispatch(540, "local"));
             let second = s.spawn(|| dispatch(540, "local"));
@@ -452,7 +451,7 @@ mod tests {
         for sec in [299, 598, 897, 1196, 1495, 1740, 1799] {
             assert_eq!(dispatch(sec, "local"), Ok(()));
         }
-        assert_eq!(status(1799)["remaining_ms"], 1_000);
+        assert_eq!(status(1799)["remaining_seconds"], 1);
         assert_eq!(dispatch(1800, "local"), Err("red_window_required"));
     }
 }
