@@ -466,6 +466,22 @@ mod tests {
     const KEY: &[u8] = b"12345678901234567890";
 
     #[test]
+    fn direct_verification_opens_only_one_host_window() {
+        let a = Auth::from_secret("owner".into(), String::new(), KEY.to_vec(), 0);
+        let code = format!("{:06}", code_for(KEY, counter()));
+        let open = |code: &str| a.open_window("host".into(), "test".into(), Some(code));
+        assert!(open("invalid").is_err());
+        assert!(a.store.lock().unwrap().windows.is_empty());
+        let result = open(&code).unwrap();
+        let id = result["window_id"].as_str().unwrap();
+        assert_eq!(result["state"], "active");
+        assert!(a.is_active(id, "host"));
+        assert!(!a.is_active(id, "other"));
+        assert!(open(&code).is_err());
+        assert_eq!(a.store.lock().unwrap().windows.len(), 1);
+    }
+
+    #[test]
     fn rfc6238_sha1_vector_and_startup_replay_floor() {
         assert_eq!(code_for(KEY, 1), 287082);
         let a = Auth::from_secret("owner".into(), String::new(), KEY.to_vec(), 99);
