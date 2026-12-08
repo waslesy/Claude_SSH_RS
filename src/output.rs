@@ -75,6 +75,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn red_output_checks_its_origin_host_before_reading() {
+        let cache = Cache::default();
+        let mut out = Stream::default();
+        out.push(b"fixture-only");
+        let id = cache.insert(out, Stream::default(), [false; 2], Some("fixture".into())).unwrap();
+        assert_eq!(cache.read(&id, None, 0, 12, |_| Err("red_window_required".into())),
+                   Err("red_window_required".into()));
+        let page = cache.read(&id, None, 0, 12, |host| {
+            assert_eq!(host, "fixture");
+            Ok(())
+        }).unwrap();
+        assert_eq!(page["text"], "fixture-only");
+    }
+
+    #[test]
     fn spill_keeps_prefix_and_small_quota_marks_only_the_limited_stream() {
         let mut out = Stream::default();
         let prefix = vec![b'A'; MEMORY_CAP];
@@ -87,13 +102,13 @@ mod tests {
         err.push_bounded(b"ignored", 3);
         let missing = [out.missing, err.missing];
         let cache = Cache::default();
-        let id = cache.insert(out, err, missing).unwrap();
+        let id = cache.insert(out, err, missing, None).unwrap();
         let tail = cache
-            .read(&id, Some("stdout"), MEMORY_CAP as u64, 12)
+            .read(&id, Some("stdout"), MEMORY_CAP as u64, 12, |_| Ok(()))
             .unwrap();
         assert_eq!(tail["text"], "TAIL");
         assert_eq!(tail["partial"], false);
-        let err = cache.read(&id, Some("stderr"), 0, 12).unwrap();
+        let err = cache.read(&id, Some("stderr"), 0, 12, |_| Ok(())).unwrap();
         assert_eq!(err["text"], "abc");
         assert_eq!(err["partial"], true);
     }
@@ -103,6 +118,7 @@ const TTL: Duration = Duration::from_secs(600);
 #[derive(Default)]
 pub struct Cache(Mutex<VecDeque<Entry>>);
 struct Entry {
+    red_host: Option<String>,
     id: String,
     expires: Instant,
     stdout: Stream,
@@ -120,6 +136,7 @@ impl Cache {
         stdout: Stream,
         stderr: Stream,
         missing: [bool; 2],
+        red_host: Option<String>,
     ) -> Result<String, &'static str> {
         let id = crate::auth::pending_id()?;
         let mut entries = self.0.lock().unwrap();
@@ -135,6 +152,7 @@ impl Cache {
             }
         }
         entries.push_back(Entry {
+            red_host,
             id: id.clone(),
             expires: now + TTL,
             stdout,
@@ -149,6 +167,7 @@ impl Cache {
         stream: Option<&str>,
         offset: u64,
         limit: usize,
+        allow_red: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<Value, String> {
         if !(1..=12288).contains(&limit) {
             return Err("limit 须为 1–12288".into());
@@ -160,6 +179,9 @@ impl Cache {
             .iter()
             .find(|e| e.id == id)
             .ok_or("输出不存在或已过期")?;
+        if let Some(host) = &e.red_host {
+            allow_red(host)?;
+        }
         let (bytes, partial) = match stream.unwrap_or("stdout") {
             "stdout" => (&e.stdout, e.missing[0]),
             "stderr" => (&e.stderr, e.missing[1]),

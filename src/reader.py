@@ -25,7 +25,10 @@ while select.select([src], [], [], idle_seconds)[0]:
         if not stat.S_ISREG(os.stat(path).st_mode):
             status = 44
         else:
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY), 'rb') as f:
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+            if path == b'/usr/lib/os-release':
+                flags |= os.O_NOFOLLOW
+            with os.fdopen(os.open(path, flags), 'rb') as f:
                 if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     f.seek(offset)
                     data = f.read(count + 1)

@@ -157,6 +157,18 @@ fn resolve_hosts(aliases: &[String], request: &HostsRequest) -> Result<HostsResp
     Ok(HostsResponse { hosts })
 }
 
+fn public_tree(host: &crate::config::HostConfig, path: &str) -> bool {
+    host.public_read_roots.iter().any(|root| path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
+}
+
+impl ClaudeSsh {
+    fn red_grant(&self, host: &str) -> Result<(&crate::auth::Auth, String), String> {
+        let auth = self.auth.as_deref().ok_or("red_window_required")?;
+        let id = auth.active_window_id(host).ok_or("red_window_required")?;
+        Ok((auth, id))
+    }
+}
+
 #[tool_router(router = tool_router)]
 impl ClaudeSsh {
     #[allow(clippy::too_many_arguments)]
@@ -193,7 +205,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。Bash 专属语法用 red 的 argv 调 /bin/bash -c。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。red 执行前先查该主机 totp status，网关自动用窗。结果 unknown 时先核实远端状态。"
+        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。Bash 专属语法用 red 的 argv 调 /bin/bash -c。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。yellow 同样受限，用户确认后传 confirm_yellow=true 开 60 秒窗，已有同主机红窗可直接用且不续期。其他宿主机命令需红窗。结果 unknown 时先核实远端状态。"
     )]
     async fn run(
         &self,
@@ -223,6 +235,9 @@ impl ClaudeSsh {
             &self.cache,
         )
         .await?;
+        if result["risk"] == "yellow" {
+            result["yellow_window"] = auth.yellow_status(result["host"].as_str().unwrap_or_default());
+        }
         if let Some(id) = window_id {
             result["red_window"] = auth.status(&id);
         }
@@ -262,7 +277,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "红操作前先按 host 查 status。active 且 remaining_seconds 足够启动就直接执行；无窗、过期或来不及启动时，说明动作与回退，再用 verify 传 host、summary、用户提供的 6 位 code。红操作实际启动时续期 300 秒，自开窗起最多 1800 秒。close 按 host 关窗。"
+        description = "红操作前先按 host 查 status。active 且 remaining_seconds 足够启动就直接执行；无窗、过期或来不及启动时，说明动作与回退，再用 verify 传 host、summary、用户提供的 6 位 code。红操作实际启动时续期 300 秒，自开窗起最多 1800 秒。status 同时返回黄窗状态；close 按 host 关闭红黄窗。"
     )]
     async fn totp(
         &self,
@@ -283,13 +298,13 @@ impl ClaudeSsh {
             }
             (TotpAction::Status, Some(host), None, None, None) => {
                 let id = auth.active_window_id(&host);
-                Ok(Json(auth.status(id.as_deref().unwrap_or_default())))
+                let mut status = auth.status(id.as_deref().unwrap_or_default());
+                status["yellow_window"] = auth.yellow_status(&host);
+                Ok(Json(status))
             }
             (TotpAction::Status, None, None, Some(id), None) => Ok(Json(auth.status(&id))),
             (TotpAction::Close, Some(host), None, None, None) => {
-                if let Some(id) = auth.active_window_id(&host) {
-                    auth.close(&id);
-                }
+                auth.close_host(&host);
                 Ok(Json(auth.status("")))
             }
             (TotpAction::Close, None, None, Some(id), None) => {
@@ -329,26 +344,20 @@ impl ClaudeSsh {
         Ok(Json(result))
     }
     #[tool(
-        description = "在指定目录按文件名通配符或正文固定字符串搜索；partial=true 表示有跳过或达到预算。"
+        description = "公开目录可直接搜，其余须有同主机红窗。在指定目录按文件名通配符或正文固定字符串搜索；partial=true 表示有跳过或达到预算。"
     )]
     async fn search(
         &self,
         Parameters(q): Parameters<SearchRequest>,
     ) -> Result<Json<serde_json::Value>, String> {
-        let cfg = self
-            .config
-            .hosts
-            .iter()
-            .find(|h| h.alias == q.host)
-            .ok_or("未知主机别名")?
-            .ssh
-            .as_ref()
-            .ok_or("此主机未配置 SSH")?;
+        let host = self.config.hosts.iter().find(|h| h.alias == q.host).ok_or("未知主机别名")?;
+        let cfg = host.ssh.as_ref().ok_or("此主机未配置 SSH")?;
         let _permit = self
             .read_slots
             .try_acquire()
             .map_err(|_| "SSH 读取繁忙，未发出请求")?;
-        crate::ssh::search(
+        let red = if public_tree(host, &q.directory) { self.red_grant(&q.host).ok() } else { Some(self.red_grant(&q.host)?) };
+        let result = crate::ssh::search(
             &self.pool,
             &q.host,
             cfg,
@@ -358,12 +367,16 @@ impl ClaudeSsh {
                 SearchMode::Content => "content",
             },
             &q.query,
+            red.is_none(),
         )
-        .await
-        .map(Json)
+        .await?;
+        if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, &q.host)) {
+            return Err("red_window_required".into());
+        }
+        Ok(Json(result))
     }
     #[tool(
-        description = "读取远端 UTF-8 文件（host/path）或续读 run 留存输出（output_id，可选 stream=stdout/stderr）；最多 12 KiB 原始字节。"
+        description = "读取远端 UTF-8 文件（host/path）或续读 run 留存输出（output_id，可选 stream=stdout/stderr）；最多 12 KiB 原始字节。系统版本与配置的公开目录可直接读，其他文件和红色命令的留存输出须有同主机红窗。"
     )]
     async fn read(
         &self,
@@ -376,7 +389,10 @@ impl ClaudeSsh {
             (None, None, Some(id), stream) => {
                 return self
                     .cache
-                    .read(id, stream.as_deref(), q.offset, limit)
+                    .read(id, stream.as_deref(), q.offset, limit, |host| {
+                        let (auth, id) = self.red_grant(host)?;
+                        if auth.is_active(&id, host) { Ok(()) } else { Err("red_window_required".into()) }
+                    })
                     .map(Json);
             }
             (Some(host), Some(path), None, None) => (host, path),
@@ -389,6 +405,9 @@ impl ClaudeSsh {
             .find(|h| h.alias == *host)
             .ok_or("未知主机别名")?;
         let cfg = h.ssh.as_ref().ok_or("此主机未配置 SSH")?;
+        let green_path = matches!(path.as_str(), "/etc/os-release" | "/usr/lib/os-release");
+        let path = if green_path { "/usr/lib/os-release" } else { path.as_str() };
+        let red = if green_path || public_tree(h, path) { self.red_grant(host).ok() } else { Some(self.red_grant(host)?) };
         let fallback = ReadBudget {
             deadline: tokio::time::Instant::now() + crate::ssh::IO_BUDGET,
             cancelled,
@@ -404,9 +423,15 @@ impl ClaudeSsh {
             result = async {
                 let _permit = self.read_slots.acquire().await.map_err(|_| "读取队列已关闭")?;
                 if tokio::time::Instant::now() >= budget.deadline { return Err("SSH 读取超时 (10s)".into()); }
-                crate::ssh::read(&self.pool, host, cfg, path, q.offset, limit, budget.deadline).await
+                if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, host)) {
+                    return Err("red_window_required".into());
+                }
+                crate::ssh::read(&self.pool, host, cfg, path, q.offset, limit, budget.deadline, red.is_none()).await
             } => result?,
         };
+        if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, host)) {
+            return Err("red_window_required".into());
+        }
         if truncated && text.is_empty() {
             return Err("limit 太小，无法容纳一个 UTF-8 字符".into());
         }
@@ -464,7 +489,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH：绿操作直接执行。每次红操作前先按 host 查 totp status；剩余秒数够本次操作启动就直接执行，否则请用户给码并 verify。网关按主机自动用窗。")
+            .with_instructions("Claude-SSH：绿操作直接执行；黄色仅限受约束操作，先查同主机窗口，无窗时说明影响并征得用户确认，再传 confirm_yellow=true。红操作先按 host 查 totp status，窗口不足时请用户给码并 verify。")
     }
 }
 

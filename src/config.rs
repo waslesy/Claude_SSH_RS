@@ -26,6 +26,8 @@ pub struct HostConfig {
     #[serde(default)]
     pub editable_files: Vec<String>,
     #[serde(default)]
+    pub public_read_roots: Vec<String>,
+    #[serde(default)]
     pub run_enabled: bool,
     pub green_scripts: Option<GreenScripts>,
     #[serde(default)]
@@ -110,6 +112,7 @@ impl Default for Config {
                     alias: (*alias).to_owned(),
                     ssh: None,
                     editable_files: Vec::new(),
+                    public_read_roots: Vec::new(),
                     run_enabled: false,
                     green_scripts: None,
                     upload_files: Vec::new(),
@@ -146,6 +149,7 @@ impl Config {
             if let Some(profile) = &host.green_scripts {
                 profile.validate()?;
             }
+            anyhow::ensure!(host.public_read_roots.len() <= 32 && host.public_read_roots.iter().all(|path| path.starts_with('/') && path.len() <= 4096 && path[1..].split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.chars().any(char::is_control))), "public_read_roots 必须为规范绝对目录，最多 32 项");
             let alias = &host.alias;
             anyhow::ensure!(
                 !alias.is_empty()

@@ -35,6 +35,7 @@ enum Language {
 #[serde(rename_all = "lowercase")]
 enum Risk {
     Green,
+    Yellow,
     Red,
 }
 
@@ -46,6 +47,9 @@ pub struct RunRequest {
         description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须先为该主机开红窗，网关自动使用。"
     )]
     risk: Risk,
+    #[serde(default)]
+    #[schemars(description = "仅在用户明确确认黄色操作后设为 true。")]
+    confirm_yellow: bool,
     #[schemars(skip)]
     pub(crate) window_id: Option<String>,
     argv: Option<Vec<String>>,
@@ -83,16 +87,24 @@ impl RunRequest {
                     && !a[0].starts_with('-')
                     && a.iter().all(|s| !s.contains('\0')) =>
             {
-                let query = self.cwd.is_none()
-                    && match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-                        ["/usr/bin/id" | "/usr/bin/uname"] => true,
-                        ["/usr/bin/du", "-s" | "-sh", "--", path]
-                        | ["/usr/bin/sha256sum", "--", path] => {
-                            path.starts_with('/') && path.len() <= 4096
-                        }
-                        _ => false,
-                    };
-                (a.iter().map(String::as_str).collect::<Vec<_>>(), "", !query)
+                let mut args: Vec<_> = a.iter().map(String::as_str).collect();
+                let fixed_program = match args.as_slice() {
+                    ["ps" | "/usr/bin/ps"] => Some("/usr/bin/ps"),
+                    ["ps" | "/usr/bin/ps", "-e" | "-A"] => Some("/usr/bin/ps"),
+                    ["free" | "/usr/bin/free"] | ["free" | "/usr/bin/free", "-h" | "-m"] => Some("/usr/bin/free"),
+                    ["df" | "/usr/bin/df"] | ["df" | "/usr/bin/df", "-h" | "-k" | "-T" | "-hT"] => Some("/usr/bin/df"),
+                    ["df" | "/usr/bin/df", "/"] | ["df" | "/usr/bin/df", "-h" | "-k" | "-T" | "-hT", "/"] => Some("/usr/bin/df"),
+                    _ => None,
+                };
+                let fixed_query = self.cwd.is_none() && fixed_program.is_some();
+                if fixed_query {
+                    args[0] = fixed_program.unwrap();
+                }
+                let existing_query = self.cwd.is_none() && match args.as_slice() {
+                    ["/usr/bin/id" | "/usr/bin/uname"] => true,
+                    _ => false,
+                };
+                (args, "", !(fixed_query || existing_query))
             }
             (None, Some(lang), Some(src)) if src.len() <= MAX_SOURCE && !src.contains('\0') => {
                 let args = match lang {
@@ -117,7 +129,7 @@ impl RunRequest {
             deadline: now + Duration::from_millis(budget),
             input,
             red: red || self.risk == Risk::Red,
-            sandboxed: self.language.is_some() && self.risk == Risk::Green,
+            sandboxed: self.language.is_some() && self.risk != Risk::Red,
         })
     }
 }
@@ -162,9 +174,13 @@ pub async fn execute(
         None
     };
     let id = q.window_id.as_deref().unwrap_or_default();
-    // Reject before opening any SSH channel. Recheck after READY and just before GO.
+    let yellow = !task.red && q.risk == Risk::Yellow;
+    // Reject before opening any SSH channel. Recheck just before GO.
     if task.red && !auth.is_active(id, host) {
         return Ok(not_started(host, "red_window_required"));
+    }
+    if yellow && !auth.yellow(host, q.confirm_yellow) {
+        return Ok(not_started(host, "yellow_confirmation_required"));
     }
 
     let reserve = Duration::from_millis(RETURN_MARGIN_MS);
@@ -249,6 +265,8 @@ pub async fn execute(
                 result = timeout_at(setup_deadline, async {
                     if task.red {
                         auth.send_go(id, host, &mut stdin).await
+                    } else if yellow {
+                        auth.send_yellow_go(host, &mut stdin).await
                     } else {
                         stdin.write_all(&[1]).await.map_err(|_| "ssh_stream_closed")
                     }
@@ -318,6 +336,7 @@ pub async fn execute(
     out.truncated |= progress::fold(out.retained.memory(), &mut out.data, PREVIEW);
     err.truncated |= progress::fold(err.retained.memory(), &mut err.data, PREVIEW);
     response["host"] = json!(host);
+    response["risk"] = json!(if task.red { "red" } else if yellow { "yellow" } else { "green" });
     response["stdout"] = json!(out.text());
     response["stderr"] = json!(err.text());
     response["stdout_truncated"] = json!(out.truncated);
@@ -330,7 +349,7 @@ pub async fn execute(
         ];
         response["stdout_partial"] = json!(missing[0]);
         response["stderr_partial"] = json!(missing[1]);
-        match cache.insert(out.retained, err.retained, missing) {
+        match cache.insert(out.retained, err.retained, missing, task.red.then(|| host.clone())) {
             Ok(id) => response["output_id"] = json!(id),
             Err(_) => response["output_cache_unavailable"] = json!(true),
         }
@@ -471,6 +490,30 @@ mod tests {
         assert!(pipe.is_empty() && diag.truncated && diag.retained.memory().is_empty());
         assert_eq!(diag.text(), "z".repeat(PREVIEW));
     }
+    #[test]
+    fn fixed_queries_and_yellow_sandbox_preserve_the_risk_floor() {
+        let prepare = |risk, argv| {
+            serde_json::from_value::<RunRequest>(json!({"host":"fixture","risk":risk,"argv":argv,
+                "confirm_yellow":true})).unwrap().prepare(Instant::now()).unwrap()
+        };
+        for (args, program) in [
+            (vec!["ps", "-e"], "/usr/bin/ps"),
+            (vec!["free", "-h"], "/usr/bin/free"),
+            (vec!["df", "-h", "/"], "/usr/bin/df"),
+        ] {
+            let task = prepare("green", args);
+            assert!(!task.red);
+            let spec: Value = serde_json::from_slice(&task.input[4..]).unwrap();
+            assert_eq!(spec["argv"][0], program);
+        }
+        for args in [vec!["/opt/test/ps"], vec!["ps", "-eo", "args"], vec!["df", "-h", "/fixture/private"], vec!["/usr/bin/sha256sum", "--", "/fixture/private"]] {
+            assert!(prepare("yellow", args).red);
+        }
+        let task = serde_json::from_value::<RunRequest>(json!({"host":"fixture","risk":"yellow",
+            "language":"python","source":"print(1)"})).unwrap().prepare(Instant::now()).unwrap();
+        assert!(task.sandboxed && !task.red);
+    }
+
     #[test]
     fn risk_floor_and_invalid_terminal() {
         let prepare = |v| {

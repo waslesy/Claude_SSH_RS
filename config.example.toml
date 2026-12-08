@@ -9,6 +9,8 @@ listen = "127.0.0.1:8810"
 
 [[hosts]]
 alias = "bench-alpha"
+# 仅列已审查、可向 MCP 客户端披露的源码或日志目录。默认无公开目录。
+# public_read_roots = ["/srv/public-source", "/var/log/public-app"]
 
 [[hosts]]
 alias = "bench-beta"

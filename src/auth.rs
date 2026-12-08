@@ -44,6 +44,7 @@ struct Store {
     windows: HashMap<String, Window>,
     last_step: u64,
     failures: VecDeque<Instant>,
+    yellow: HashMap<String, Instant>,
 }
 struct Window {
     host: String,
@@ -91,6 +92,7 @@ fn code_for(secret: &[u8], step: u64) -> u32 {
 impl Store {
     fn prune(&mut self, now: Instant) {
         self.windows.retain(|_, w| now < w.expiry());
+        self.yellow.retain(|_, expires| now < *expires);
     }
     fn consume(
         &mut self,
@@ -202,6 +204,7 @@ impl Auth {
                 // Refuse every step that could have been accepted before this startup.
                 last_step: startup_step.saturating_add(1),
                 failures: VecDeque::new(),
+                yellow: HashMap::new(),
             }),
         }
     }
@@ -239,6 +242,61 @@ impl Auth {
         store.windows.insert(id, Window { host, active: Active::new(now) });
         Ok(response)
     }
+    pub fn yellow(&self, host: &str, confirm: bool) -> bool {
+        self.yellow_at(host, confirm, Instant::now)
+    }
+
+    fn yellow_at(&self, host: &str, confirm: bool, clock: impl FnOnce() -> Instant) -> bool {
+        let mut store = self.store.lock().unwrap();
+        let now = clock();
+        store.prune(now);
+        if store.windows.values().any(|window| window.host == host) || store.yellow.contains_key(host) {
+            return true;
+        }
+        if confirm && store.yellow.len() < MAX_WINDOWS {
+            store.yellow.insert(host.to_owned(), now + Duration::from_secs(60));
+            return true;
+        }
+        false
+    }
+
+    pub fn yellow_status(&self, host: &str) -> serde_json::Value {
+        let mut store = self.store.lock().unwrap();
+        let now = Instant::now();
+        store.prune(now);
+        match store.yellow.get(host) {
+            Some(expiry) => serde_json::json!({"state":"active", "host":host,
+                "remaining_seconds":expiry.duration_since(now).as_nanos().div_ceil(1_000_000_000) as u64}),
+            None => serde_json::json!({"state":"closed_or_expired"}),
+        }
+    }
+
+    pub fn close_host(&self, host: &str) {
+        let mut store = self.store.lock().unwrap();
+        store.windows.retain(|_, window| window.host != host);
+        store.yellow.remove(host);
+    }
+
+    pub async fn send_yellow_go(
+        &self,
+        host: &str,
+        pipe: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Result<(), &'static str> {
+        std::future::poll_fn(|cx| {
+            use std::{pin::Pin, task::Poll};
+            let mut store = self.store.lock().unwrap();
+            store.prune(Instant::now());
+            if !store.windows.values().any(|w| w.host == host) && !store.yellow.contains_key(host) {
+                return Poll::Ready(Err("yellow_confirmation_required"));
+            }
+            match Pin::new(&mut *pipe).poll_write(cx, &[1]) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(1)) => Poll::Ready(Ok(())),
+                _ => Poll::Ready(Err("ssh_stream_closed")),
+            }
+        }).await
+    }
+
     pub fn active_window_id(&self, host: &str) -> Option<String> {
         let mut store = self.store.lock().unwrap();
         store.prune(Instant::now());
@@ -423,6 +481,43 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn yellow_dispatch_requires_live_grant_for_the_target() {
+        let auth = Auth::from_secret("owner".into(), String::new(), KEY.to_vec(), 0);
+        let mut bytes = Vec::new();
+        assert!(auth.yellow("a", true));
+        assert_eq!(auth.send_yellow_go("b", &mut bytes).await, Err("yellow_confirmation_required"));
+        assert!(bytes.is_empty());
+        assert_eq!(auth.send_yellow_go("a", &mut bytes).await, Ok(()));
+        auth.close_host("a");
+        assert_eq!(auth.send_yellow_go("a", &mut bytes).await, Err("yellow_confirmation_required"));
+        assert_eq!(bytes, [1]);
+    }
+
+    #[test]
+    fn yellow_is_host_bound_and_does_not_extend_either_window() {
+        let auth = Auth::from_secret("owner".into(), String::new(), KEY.to_vec(), 0);
+        let now = Instant::now();
+        let yellow = |host, confirm, sec| {
+            auth.yellow_at(host, confirm, || now + Duration::from_secs(sec))
+        };
+        assert!(!yellow("a", false, 0));
+        assert!(yellow("a", true, 0));
+        assert!(!yellow("b", false, 1));
+        assert!(!auth.is_active("a", "a"));
+        assert!(yellow("a", true, 59));
+        assert!(!yellow("a", false, 60));
+        auth.store.lock().unwrap().windows.insert(
+            "red".into(), Window { host: "a".into(), active: Active::new(now) },
+        );
+        assert!(yellow("a", false, 299));
+        assert!(!yellow("b", false, 299));
+        assert!(!yellow("a", false, 300));
+        assert!(yellow("b", true, 300));
+        auth.close_host("b");
+        assert!(!yellow("b", false, 300));
     }
 
     #[test]

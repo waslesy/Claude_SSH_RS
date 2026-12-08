@@ -10,9 +10,13 @@ pub(crate) const IO_BUDGET: Duration = Duration::from_secs(10);
 const LIMIT: usize = 12 * 1024;
 const READER: &str = r#"import os, stat, sys
 try:
-    if not stat.S_ISREG(os.stat(sys.argv[1]).st_mode):
-        sys.exit(44)
-    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    path = sys.argv[1]
+    if sys.argv[4] == "1":
+        fd = public_open(path)
+    else:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            sys.exit(44)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         sys.exit(44)
@@ -65,6 +69,7 @@ async fn bounded(mut r: impl AsyncRead + Unpin, limit: usize) -> std::io::Result
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn read(
     pool: &crate::pool::Pool,
     alias: &str,
@@ -73,6 +78,7 @@ pub async fn read(
     offset: u64,
     limit: usize,
     deadline: tokio::time::Instant,
+    public: bool,
 ) -> Result<(String, bool), String> {
     if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
         return Err("需要有效的远端绝对路径".into());
@@ -83,7 +89,7 @@ pub async fn read(
     if limit == 0 || limit > LIMIT || offset > i64::MAX as u64 {
         return Err("无效的字节范围".into());
     }
-    let mut bytes = if matches!(
+    let mut bytes = if !public && matches!(
         c.persistent_reader,
         crate::config::ReaderMode::Bool(true) | crate::config::ReaderMode::Auto
     ) {
@@ -92,11 +98,12 @@ pub async fn read(
             .await?
     } else {
         let remote = format!(
-            "/usr/bin/python3 -I -S -c {} {} {} {}",
-            quote(READER),
+            "/usr/bin/python3 -I -S -c {} {} {} {} {}",
+            quote(&format!("import os, stat, sys\n{}\n{READER}", include_str!("public_path.py"))),
             quote(path),
             offset,
-            limit
+            limit,
+            u8::from(public)
         );
         exchange_until(pool, alias, c, remote, None, limit + 1, deadline, None).await?
     };
@@ -276,6 +283,7 @@ pub(crate) fn ssh_command(c: &SshConfig, socket: &std::path::Path, master: bool)
     .kill_on_drop(true);
     cmd
 }
+#[allow(clippy::too_many_arguments)]
 pub async fn search(
     pool: &crate::pool::Pool,
     alias: &str,
@@ -283,6 +291,7 @@ pub async fn search(
     path: &str,
     mode: &str,
     query: &str,
+    public: bool,
 ) -> Result<serde_json::Value, String> {
     if !path.starts_with('/')
         || path.len() > 4096
@@ -295,11 +304,12 @@ pub async fn search(
         return Err("需要绝对目录、有效搜索模式和 1–512 字节查询".into());
     }
     let cmd = format!(
-        "/usr/bin/python3 -I -c {} {} {} {}",
-        quote(include_str!("search.py")),
+        "/usr/bin/python3 -I -c {} {} {} {} {}",
+        quote(&format!("import os, stat\n{}\n{}", include_str!("public_path.py"), include_str!("search.py"))),
         quote(path),
         quote(mode),
-        quote(query)
+        quote(query),
+        u8::from(public)
     );
     let bytes = exchange(pool, alias, c, cmd, None, LIMIT + 1).await?;
     serde_json::from_slice(&bytes).map_err(|_| "远端搜索响应不是有效 JSON".into())
