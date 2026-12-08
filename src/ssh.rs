@@ -1,6 +1,6 @@
 //! Fixed read-only SSH operation. No user-supplied command or shell source.
 use crate::config::SshConfig;
-use std::{process::Stdio, time::Duration};
+use std::{io, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -151,17 +151,28 @@ async fn exchange_until(
         return Err("SSH 读取超时 (10s)".into());
     }
     let mut cmd = channel(socket, c, &remote);
-    if input.is_some() {
+    if input.is_some() || approval.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = match approval {
-        Some((auth, id)) => auth.dispatch(id, alias, || cmd.spawn())?,
-        None => cmd.spawn().map_err(|e| format!("无法启动 OpenSSH: {e}"))?,
-    };
-    let out = child.stdout.take().unwrap();
+    let mut child = cmd.spawn().map_err(|e| format!("无法启动 OpenSSH: {e}"))?;
+    let mut out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
     let result = tokio::time::timeout_at(deadline, async {
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
+        if let Some((auth, id)) = approval {
+            let mut ready = [0; 6];
+            match out.read_exact(&mut ready).await {
+                Ok(_) if ready == *b"READY\n" => {
+                    let mut pipe = stdin.take().unwrap();
+                    auth.send_go(id, alias, &mut pipe)
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                Ok(_) => return Err(io::Error::other("invalid edit readiness marker")),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => (),
+                Err(e) => return Err(e),
+            }
+        }
         let send = async {
             if let Some(mut pipe) = stdin {
                 pipe.write_all(input.unwrap_or_default()).await?;

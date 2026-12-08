@@ -190,12 +190,11 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在明确启用的主机执行有 CPU、RAM 和时限约束的任务。优先传 language=python/js 与 source；或传字面量 argv。unknown 不等于成功，先核实实际状态，勿自动重试。"
+        description = "在明确启用的主机执行有 CPU、RAM 和时限约束的任务。green 脚本使用 language=python/js/shell 和 source，获准日志位于 /logs。也可传字面量 argv。unknown 不等于成功，先核实实际状态，勿自动重试。"
     )]
     async fn run(
         &self,
         Parameters(q): Parameters<crate::run::RunRequest>,
-        extensions: rmcp::model::Extensions,
         cancelled: tokio_util::sync::CancellationToken,
     ) -> Result<Json<serde_json::Value>, String> {
         let host = self
@@ -211,11 +210,8 @@ impl ClaudeSsh {
             auth,
             &self.pool,
             &self.run_slots,
-            extensions
-                .get::<axum::http::request::Parts>()
-                .and_then(|parts| parts.extensions.get::<ReadBudget>())
-                .map_or(&cancelled, |budget| &budget.cancelled),
-            cfg,
+            &cancelled,
+            (cfg, host.green_scripts.as_ref()),
             q,
             &self.cache,
         )

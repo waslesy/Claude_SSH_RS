@@ -27,10 +27,48 @@ pub struct HostConfig {
     pub editable_files: Vec<String>,
     #[serde(default)]
     pub run_enabled: bool,
+    pub green_scripts: Option<GreenScripts>,
     #[serde(default)]
     pub upload_files: Vec<String>,
     #[serde(default)]
     pub download_files: Vec<String>,
+}
+
+/// Target-side sandbox root and exact log files. Files appear at /logs/<basename>.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GreenScripts {
+    pub root: String,
+    pub logs: Vec<String>,
+}
+
+impl GreenScripts {
+    fn validate(&self) -> anyhow::Result<()> {
+        fn safe(path: &str) -> bool {
+            path.starts_with('/')
+                && path.len() <= 1024
+                && path[1..].split('/').all(|c| {
+                    !matches!(c, "" | "." | "..")
+                        && c.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+        }
+        anyhow::ensure!(
+            safe(&self.root),
+            "green_scripts.root 须为独立的目标机绝对路径"
+        );
+        let mut names = std::collections::HashSet::new();
+        anyhow::ensure!(
+            !self.logs.is_empty()
+                && self.logs.len() <= 32
+                && self
+                    .logs
+                    .iter()
+                    .all(|p| safe(p) && names.insert(p.rsplit('/').next().unwrap())),
+            "green_scripts.logs 须为 1–32 个绝对路径，且文件名不能重复"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -73,6 +111,7 @@ impl Default for Config {
                     ssh: None,
                     editable_files: Vec::new(),
                     run_enabled: false,
+                    green_scripts: None,
                     upload_files: Vec::new(),
                     download_files: Vec::new(),
                 })
@@ -103,6 +142,9 @@ impl Config {
         for host in &cfg.hosts {
             if let Some(ssh) = &host.ssh {
                 crate::ssh::validate(ssh)?;
+            }
+            if let Some(profile) = &host.green_scripts {
+                profile.validate()?;
             }
             let alias = &host.alias;
             anyhow::ensure!(
