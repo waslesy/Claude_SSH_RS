@@ -208,7 +208,8 @@ impl ClaudeSsh {
         let (Some(auth), Some(cfg), true) = (&self.auth, &host.ssh, host.run_enabled) else {
             return Ok(Json(crate::run::not_started(&q.host, "run_disabled")));
         };
-        crate::run::execute(
+        let window_id = q.window_id.clone();
+        let mut result = crate::run::execute(
             auth,
             &self.pool,
             &self.run_slots,
@@ -217,8 +218,11 @@ impl ClaudeSsh {
             q,
             &self.cache,
         )
-        .await
-        .map(Json)
+        .await?;
+        if let Some(id) = window_id {
+            result["red_window"] = auth.status(&id);
+        }
+        Ok(Json(result))
     }
 
     #[tool(
@@ -254,7 +258,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，优先用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id；open 保留网页审批。"
+        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，已有该主机的 window_id 时直接复用，状态不确定先 status；仅缺窗或过期时再向用户要码，用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id；open 保留网页审批。"
     )]
     async fn totp(
         &self,
@@ -309,9 +313,9 @@ impl ClaudeSsh {
         if !auth.is_active(id, &q.host) {
             return Err("red_window_required".into());
         }
-        crate::ssh::edit(&self.pool, &q.host, cfg, &q, auth, id)
-            .await
-            .map(Json)
+        let mut result = crate::ssh::edit(&self.pool, &q.host, cfg, &q, auth, id).await?;
+        result["red_window"] = auth.status(id);
+        Ok(Json(result))
     }
     #[tool(
         description = "在指定目录按文件名通配符或正文固定字符串搜索；partial=true 表示有跳过或达到预算。"
@@ -449,7 +453,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH：列出、搜索、读取；只在显式许可的路径编辑。")
+            .with_instructions("Claude-SSH：列出、搜索、读取；只在显式许可的路径编辑。同主机红窗复用 window_id，按 remaining_seconds 读取剩余秒数；受保护操作实际启动后续期至 300 秒，开窗满 1800 秒到期。普通读取、状态查询不续期。状态不明先查 totp status，缺窗或过期才请用户提供新码。")
     }
 }
 
