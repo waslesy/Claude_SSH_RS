@@ -38,7 +38,7 @@ def browser(origin, link, snapshot=None, expected=200, origin_header=None):
         with urllib.request.urlopen(req, timeout=4) as r:
             assert r.status == expected, r.status
             assert r.headers['Cache-Control'] == 'no-store'
-            assert r.headers['Referrer-Policy'] == 'no-referrer'
+            assert r.headers['Referrer-Policy'] == 'same-origin'
             return r.read().decode()
     except urllib.error.HTTPError as e:
         assert e.code == expected, e.code

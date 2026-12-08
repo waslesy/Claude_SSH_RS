@@ -1,16 +1,21 @@
 //! Synchronous managed execution. The SSH channel carries a fixed launcher; stdin carries argv/source.
-use std::{future::poll_fn, io, pin::Pin, process::Stdio, task::Poll, time::Duration};
+use std::{io, process::Stdio, time::Duration};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::Semaphore,
     time::{Instant, timeout_at},
 };
 
-use crate::{auth::Auth, config::SshConfig, pool::Pool, ssh};
+use crate::{
+    auth::Auth,
+    config::{GreenScripts, SshConfig},
+    pool::Pool,
+    ssh,
+};
 
 #[path = "progress.rs"]
 mod progress;
@@ -38,7 +43,7 @@ enum Risk {
 pub struct RunRequest {
     pub host: String,
     #[schemars(
-        description = "固定只读 argv 可声明 green 免审批。其余调用须提供本主机有效 window_id。"
+        description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须提供有效 window_id。"
     )]
     risk: Risk,
     window_id: Option<String>,
@@ -53,6 +58,7 @@ struct Task {
     deadline: Instant,
     input: Vec<u8>,
     red: bool,
+    sandboxed: bool,
 }
 
 impl RunRequest {
@@ -93,7 +99,7 @@ impl RunRequest {
                     Language::Js => vec!["/usr/bin/node", "--max-old-space-size=96", "-"],
                     Language::Shell => vec!["/bin/sh", "-s"],
                 };
-                (args, src.as_str(), true)
+                (args, src.as_str(), false)
             }
             _ => return Err("使用 argv 或 language + source，二选一；源码上限 64 KiB"),
         };
@@ -110,6 +116,7 @@ impl RunRequest {
             deadline: now + Duration::from_millis(budget),
             input,
             red: red || self.risk == Risk::Red,
+            sandboxed: self.language.is_some() && self.risk == Risk::Green,
         })
     }
 }
@@ -135,7 +142,7 @@ pub async fn execute(
     pool: &Pool,
     global: &Admission,
     cancelled: &tokio_util::sync::CancellationToken,
-    config: &SshConfig,
+    (config, profile): (&SshConfig, Option<&GreenScripts>),
     q: RunRequest,
     cache: &crate::output::Cache,
 ) -> Result<Value, String> {
@@ -145,6 +152,14 @@ pub async fn execute(
         return Ok(not_started(host, "busy"));
     };
     let task = q.prepare(start)?;
+    let sandbox = if task.sandboxed {
+        let Some(profile) = profile else {
+            return Ok(not_started(host, "read_only_runtime_unavailable"));
+        };
+        Some(profile)
+    } else {
+        None
+    };
     let id = q.window_id.as_deref().unwrap_or_default();
     // Reject before opening any SSH channel. Recheck after READY and just before GO.
     if task.red && !auth.is_active(id, host) {
@@ -178,10 +193,14 @@ pub async fn execute(
     }
     // No user-provided text appears in this command. The fixed unit serializes even
     // across HTTP disconnects; its RuntimeMaxSec includes the worker's stdin wait.
+    let (preflight, isolation) = sandbox.map_or_else(
+        || (String::new(), format!("--uid={}", config.user)),
+        sandbox_options,
+    );
     let cmd = format!(
-        "LC_ALL=C exec /usr/bin/systemd-run --no-ask-password --quiet --wait --pipe --collect --unit=claude-ssh-task.service --service-type=exec --expand-environment=no --uid={} --property=CPUQuota=100% --property=MemoryMax=256M --property=MemorySwapMax=0 --property=OOMPolicy=stop --property=ExitType=cgroup --property=KillMode=control-group --property=TimeoutStartSec=2s --property=RuntimeMaxSec={runtime_ms}ms --property=TimeoutStopSec=500ms /usr/bin/python3 -I -c {}",
-        config.user,
-        ssh::quote(include_str!("worker.py"))
+        "{preflight}LC_ALL=C exec /usr/bin/systemd-run --no-ask-password --quiet --wait --pipe --collect --unit=claude-ssh-task.service --service-type=exec --expand-environment=no {isolation} --property=CPUQuota=100% --property=MemoryMax=256M --property=MemorySwapMax=0 --property=OOMPolicy=stop --property=ExitType=main --property=KillMode=control-group --property=TimeoutStartSec=2s --property=RuntimeMaxSec={runtime_ms}ms --property=TimeoutStopSec=500ms /usr/bin/python3 -I -c {}{}",
+        ssh::quote(include_str!("worker.py")),
+        if sandbox.is_some() { " sandbox" } else { "" }
     );
     if cancelled.is_cancelled() {
         return Ok(not_started(host, "cancelled"));
@@ -199,8 +218,12 @@ pub async fn execute(
     let mut out = Preview::default();
     let mut err = Preview::default();
     let mut sent = false;
-    let mut before_go = "runtime_unavailable";
-    let result = timeout_at(task.deadline, async {
+    let mut before_go = if task.sandboxed {
+        "read_only_runtime_unavailable"
+    } else {
+        "runtime_unavailable"
+    };
+    let execution = timeout_at(task.deadline, async {
         let exchange = async {
             let (tag, data) = timeout_at(setup_deadline, frame(&mut stdout))
                 .await
@@ -211,43 +234,25 @@ pub async fn execute(
             timeout_at(setup_deadline, stdin.write_all(&task.input))
                 .await
                 .map_err(io::Error::other)??;
-            let go = timeout_at(
-                setup_deadline,
-                poll_fn(|cx| {
-                    if cancelled.is_cancelled() {
-                        return Poll::Ready(Err("cancelled"));
-                    }
-                    if Instant::now() >= setup_deadline {
-                        return Poll::Ready(Err("setup_timeout"));
-                    }
-                    let mut launch = || match Pin::new(&mut stdin).poll_write(cx, &[1]) {
-                        Poll::Pending => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                        Poll::Ready(Ok(1)) => Ok(()),
-                        _ => Err(io::Error::other("SSH stdin closed")),
-                    };
-                    if !task.red {
-                        return match launch() {
-                            Ok(()) => Poll::Ready(Ok(())),
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
-                            Err(_) => Poll::Ready(Err("ssh_stream_closed")),
-                        };
-                    }
-                    let mut pending = false;
-                    let result = auth.dispatch(id, host, || {
-                        let r = launch();
-                        pending = r
-                            .as_ref()
-                            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
-                        r
-                    });
-                    if pending {
-                        Poll::Pending
+            let (tag, data) = timeout_at(setup_deadline, frame(&mut stdout))
+                .await
+                .map_err(io::Error::other)??;
+            if tag == b'T' {
+                return terminal(&data).map(Some);
+            }
+            if tag != b'G' || !data.is_empty() {
+                return Err(io::Error::other("expected prelaunch READY"));
+            }
+            let go = tokio::select! { biased;
+                _ = cancelled.cancelled() => Ok(Err("cancelled")),
+                result = timeout_at(setup_deadline, async {
+                    if task.red {
+                        auth.send_go(id, host, &mut stdin).await
                     } else {
-                        Poll::Ready(result)
+                        stdin.write_all(&[1]).await.map_err(|_| "ssh_stream_closed")
                     }
-                }),
-            )
-            .await;
+                }) => result,
+            };
             match go {
                 Ok(Ok(())) => sent = true,
                 Ok(Err(reason)) => {
@@ -257,7 +262,7 @@ pub async fn execute(
                 }
                 Err(e) => return Err(io::Error::other(e)),
             }
-            drop(stdin);
+
             loop {
                 let (tag, data) = frame(&mut stdout).await?;
                 match tag {
@@ -270,11 +275,19 @@ pub async fn execute(
         };
         // SSH diagnostic stderr is separate from program stderr. Always drain both.
         tokio::join!(exchange, drain(stderr), child.wait())
-    })
-    .await;
+    });
+    let result = tokio::select! {
+        result = execution => Some(result),
+        _ = cancelled.cancelled() => None,
+    };
+    drop(stdin);
+    let was_cancelled = result.is_none();
+    if was_cancelled {
+        tracing::info!(%host, "run cancellation observed");
+    }
     let mut response = match result {
-        Ok((Ok(Some(terminal)), _, Ok(status))) if status.success() => terminal,
-        Ok((_, Ok(diag), _)) if !sent => {
+        Some(Ok((Ok(Some(terminal)), _, Ok(status)))) if status.success() => terminal,
+        Some(Ok((_, Ok(diag), _))) if !sent => {
             let text = diag.text();
             let reason = if text.contains("Unit claude-ssh-task.service was already loaded")
                 || text.contains("Unit claude-ssh-task.service already exists")
@@ -289,15 +302,20 @@ pub async fn execute(
             }
             v
         }
-        Err(_) if !sent => not_started(host, "setup_timeout"),
-        Ok(_) if !sent => not_started(host, before_go),
+        Some(Err(_)) if !sent => not_started(host, "setup_timeout"),
+        Some(Ok(_)) if !sent => not_started(host, before_go),
+        None if !sent => not_started(host, "cancelled"),
         _ => json!({"state":"unknown", "reason":"no_confirmed_terminal_state"}),
     };
     if result_is_unknown(&response) {
+        // Allow OpenSSH to forward the stdin EOF before tearing down its mux channel.
+        if was_cancelled {
+            let _ = tokio::time::timeout(Duration::from_millis(800), child.wait()).await;
+        }
         let _ = child.start_kill();
     }
-    out.truncated |= progress::fold(&out.retained, &mut out.data, PREVIEW);
-    err.truncated |= progress::fold(&err.retained, &mut err.data, PREVIEW);
+    out.truncated |= progress::fold(out.retained.memory(), &mut out.data, PREVIEW);
+    err.truncated |= progress::fold(err.retained.memory(), &mut err.data, PREVIEW);
     response["host"] = json!(host);
     response["stdout"] = json!(out.text());
     response["stderr"] = json!(err.text());
@@ -305,16 +323,54 @@ pub async fn execute(
     response["stderr_truncated"] = json!(err.truncated);
     if out.truncated || err.truncated {
         let incomplete = result_is_unknown(&response);
-        match cache.insert(
-            out.retained,
-            err.retained,
-            [out.missing || incomplete, err.missing || incomplete],
-        ) {
+        let missing = [
+            out.retained.missing || incomplete,
+            err.retained.missing || incomplete,
+        ];
+        response["stdout_partial"] = json!(missing[0]);
+        response["stderr_partial"] = json!(missing[1]);
+        match cache.insert(out.retained, err.retained, missing) {
             Ok(id) => response["output_id"] = json!(id),
             Err(_) => response["output_cache_unavailable"] = json!(true),
         }
     }
     Ok(response)
+}
+
+fn sandbox_options(profile: &GreenScripts) -> (String, String) {
+    use std::fmt::Write as _;
+    // Paths come exclusively from validated operator configuration. Never mount directories
+    // containing both logs and secrets. Reject symlinks and non-regular files at the source.
+    let mut preflight = String::new();
+    let mut opts = format!(
+        concat!(
+            "--property=RootDirectory={} --property=DynamicUser=yes --property=MountAPIVFS=yes ",
+            "--property=ProtectSystem=strict --property=PrivateDevices=yes --property=PrivateNetwork=yes ",
+            "--property=PrivateIPC=yes --property=ProtectProc=invisible --property=ProcSubset=pid ",
+            "--property=ProtectControlGroups=yes --property=ProtectKernelTunables=yes ",
+            "--property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=RestrictNamespaces=yes ",
+            "--property=SystemCallArchitectures=native --property=SystemCallErrorNumber=EPERM ",
+            "'--property=SystemCallFilter=~connect @mount @privileged @keyring @aio' ",
+            "'--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=32M,mode=1777 /run:ro /dev/shm:ro' ",
+            "--working-directory=/tmp --setenv=HOME=/tmp --setenv=TMPDIR=/tmp ",
+            "--property=BindReadOnlyPaths=/sys/fs/cgroup"
+        ),
+        profile.root
+    );
+    for log in &profile.logs {
+        let name = log.rsplit('/').next().unwrap();
+        write!(
+            preflight,
+            "test -f {log} && test \"$(/usr/bin/realpath -e -- {log})\" = {log} || exit 1; "
+        )
+        .unwrap();
+        write!(
+            opts,
+            " --property=BindReadOnlyPaths={log}:/logs/{name}:norbind"
+        )
+        .unwrap();
+    }
+    (preflight, opts)
 }
 
 fn result_is_unknown(v: &Value) -> bool {
@@ -345,8 +401,7 @@ fn terminal(data: &[u8]) -> io::Result<Value> {
 #[derive(Default)]
 struct Preview {
     data: Vec<u8>,
-    retained: Vec<u8>,
-    missing: bool,
+    retained: crate::output::Stream,
     truncated: bool,
 }
 impl Preview {
@@ -357,9 +412,7 @@ impl Preview {
     }
     fn push(&mut self, s: &[u8]) {
         self.preview(s);
-        let n = s.len().min(crate::output::STREAM_CAP - self.retained.len());
-        self.retained.extend_from_slice(&s[..n]);
-        self.missing |= n != s.len();
+        self.retained.push(s);
     }
     fn text(&self) -> String {
         // Decode once, then drop an incomplete trailing sequence only when truncated.
@@ -411,10 +464,10 @@ mod tests {
     }
     #[tokio::test]
     async fn diagnostic_drains_without_retention() {
-        let input = vec![b'z'; crate::output::STREAM_CAP + 1];
+        let input = vec![b'z'; 1024 * 1024 + 1];
         let mut pipe = input.as_slice();
         let diag = drain(&mut pipe).await.unwrap();
-        assert!(pipe.is_empty() && diag.truncated && diag.retained.is_empty());
+        assert!(pipe.is_empty() && diag.truncated && diag.retained.memory().is_empty());
         assert_eq!(diag.text(), "z".repeat(PREVIEW));
     }
     #[test]
@@ -432,12 +485,18 @@ mod tests {
         assert!(!prepare(
             json!({"host":"local","risk":"green","argv":["/usr/bin/id"]})
         ));
-        assert!(prepare(
-            json!({"host":"local","risk":"green","language":"shell","source":"true"})
-        ));
-        assert!(prepare(
-            json!({"host":"local","risk":"green","language":"python","source":"print(1)"})
-        ));
+        for language in ["python", "js", "shell"] {
+            let task = |risk| {
+                serde_json::from_value::<RunRequest>(json!({
+                    "host":"local", "risk":risk, "language":language, "source":""
+                }))
+                .unwrap()
+                .prepare(Instant::now())
+                .unwrap()
+            };
+            assert!(task("green").sandboxed && !task("green").red);
+            assert!(task("red").red && !task("red").sandboxed);
+        }
         for argv in [
             json!(["id"]),
             json!(["/usr/bin/id", "-u"]),

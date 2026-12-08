@@ -21,6 +21,7 @@ use subtle::ConstantTimeEq;
 
 const STEP_SECS: u64 = 30;
 const PENDING: Duration = Duration::from_secs(600);
+const IDLE: Duration = Duration::from_secs(300);
 const HARD: Duration = Duration::from_secs(1800);
 const MAX_WINDOWS: usize = 32;
 const FAILURE_PERIOD: Duration = Duration::from_secs(60);
@@ -60,15 +61,13 @@ struct Window {
     active: Option<Active>,
 }
 struct Active {
-    idle: Duration,
     idle_until: Instant,
     hard_until: Instant,
 }
 impl Active {
-    fn new(now: Instant, idle: Duration) -> Self {
+    fn new(now: Instant) -> Self {
         Self {
-            idle,
-            idle_until: now + idle,
+            idle_until: now + IDLE,
             hard_until: now + HARD,
         }
     }
@@ -252,8 +251,11 @@ impl Auth {
         )
     }
     pub fn status(&self, id: &str) -> serde_json::Value {
+        self.status_at(id, Instant::now)
+    }
+    fn status_at(&self, id: &str, clock: impl FnOnce() -> Instant) -> serde_json::Value {
         let mut store = self.store.lock().unwrap();
-        let now = Instant::now();
+        let now = clock();
         store.prune(now);
         let Some(w) = store.windows.get(id) else {
             return serde_json::json!({"state":"closed_or_expired"});
@@ -283,15 +285,43 @@ impl Auth {
     ) -> Result<T, &'static str> {
         self.dispatch_at(id, host, Instant::now, launch)
     }
+    pub async fn send_go(
+        &self,
+        id: &str,
+        host: &str,
+        pipe: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Result<(), &'static str> {
+        use std::{future::poll_fn, io, pin::Pin, task::Poll};
+        poll_fn(|cx| {
+            let mut pending = false;
+            let result = self.dispatch(id, host, || {
+                match Pin::new(&mut *pipe).poll_write(cx, &[1]) {
+                    Poll::Pending => {
+                        pending = true;
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    }
+                    Poll::Ready(Ok(1)) => Ok(()),
+                    _ => Err(io::Error::other("SSH stdin closed")),
+                }
+            });
+            if pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(result)
+            }
+        })
+        .await
+    }
     fn dispatch_at<T>(
         &self,
         id: &str,
         host: &str,
-        clock: impl Fn() -> Instant,
+        clock: impl FnOnce() -> Instant,
         launch: impl FnOnce() -> std::io::Result<T>,
     ) -> Result<T, &'static str> {
         let mut store = self.store.lock().unwrap();
-        store.prune(clock());
+        let now = clock();
+        store.prune(now);
         let active = store
             .windows
             .get_mut(id)
@@ -299,7 +329,7 @@ impl Auth {
             .and_then(|w| w.active.as_mut())
             .ok_or("red_window_required")?;
         let task = launch().map_err(|_| "ssh_launch_failed")?;
-        active.idle_until = clock() + active.idle;
+        active.idle_until = (now + IDLE).min(active.hard_until);
         tracing::info!(%host, "red task dispatched");
         Ok(task)
     }
@@ -312,7 +342,7 @@ impl Auth {
             .unwrap()
             .consume(&self.secret, Instant::now(), counter(), code)
     }
-    fn approve(&self, key: &str, code: &str, idle_minutes: u64) -> Result<(), StatusCode> {
+    fn approve(&self, key: &str, code: &str) -> Result<(), StatusCode> {
         let mut store = self.store.lock().unwrap();
         let now = Instant::now();
         store.prune(now);
@@ -325,7 +355,7 @@ impl Auth {
         store.consume(&self.secret, now, counter(), code)?;
         let w = store.windows.get_mut(&id).unwrap();
         w.browser_key = None;
-        w.active = Some(Active::new(now, Duration::from_secs(idle_minutes * 60)));
+        w.active = Some(Active::new(now));
         tracing::info!(host = %w.host, "red window approved");
         Ok(())
     }
@@ -351,7 +381,7 @@ async fn form(State(auth): State<std::sync::Arc<Auth>>, Path(key): Path<String>)
             escape(&w.host, &mut body);
             body.push_str("</p><p>动作与回退：");
             escape(&w.summary, &mut body);
-            body.push_str(r#"</p><form method="post"><label>六位动态码 <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><p><label>空闲分钟数 <input name="idle_minutes" type="number" value="5" min="1" max="30" required></label></p><button>确认开窗</button></form><p>确认只开窗，不执行任何历史请求。</p>"#);
+            body.push_str(r#"</p><form method="post"><label>六位动态码 <input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label><p>空闲 5 分钟关闭，开窗后最多 30 分钟。</p><button>确认开窗</button></form><p>确认只开窗，不执行任何历史请求。</p>"#);
             html(StatusCode::OK, &body)
         }
         None => html(StatusCode::NOT_FOUND, "链接已失效。"),
@@ -360,7 +390,6 @@ async fn form(State(auth): State<std::sync::Arc<Auth>>, Path(key): Path<String>)
 #[derive(serde::Deserialize)]
 struct Approval {
     code: String,
-    idle_minutes: u64,
 }
 async fn submit(
     State(auth): State<std::sync::Arc<Auth>>,
@@ -371,18 +400,26 @@ async fn submit(
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(auth.origin.as_str()) {
         return html(StatusCode::FORBIDDEN, "来源不匹配，请从原链接打开。 ");
     }
-    if !(1..=30).contains(&f.idle_minutes) {
-        return html(StatusCode::BAD_REQUEST, "空闲分钟数必须在 1–30 之间。 ");
-    }
-    match auth.approve(&key, f.code.trim(), f.idle_minutes) {
+    match auth.approve(&key, f.code.trim()) {
         Ok(()) => html(StatusCode::OK, "红灯窗口已开启，请回到原对话。"),
-        Err(s) => html(s, "未开窗。请返回原链接，等下一枚动态码后重试。"),
+        Err(StatusCode::FORBIDDEN) => html(
+            StatusCode::FORBIDDEN,
+            "动态码不正确、已过期或已用过。请确认验证器里选的是本候选条目（不是生产条目），等下一枚码再试。",
+        ),
+        Err(StatusCode::TOO_MANY_REQUESTS) => html(
+            StatusCode::TOO_MANY_REQUESTS,
+            "动态码错误次数过多，请等满一分钟后重试。",
+        ),
+        Err(_) => html(
+            StatusCode::NOT_FOUND,
+            "审批链接已失效，请回到原对话重新申请。",
+        ),
     }
 }
 fn html(status: StatusCode, body: &str) -> Response {
     (
         status,
-        [("cache-control", "no-store"), ("referrer-policy", "no-referrer"),
+        [("cache-control", "no-store"), ("referrer-policy", "same-origin"),
          ("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
          ("x-content-type-options", "nosniff")],
         Html(format!("<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Claude-SSH 授权</title><body>{body}</body></html>")),
@@ -481,7 +518,7 @@ mod tests {
                     host: "local".into(),
                     summary: String::new(),
                     pending_until: now,
-                    active: Some(Active::new(now, Duration::from_secs(300))),
+                    active: Some(Active::new(now)),
                 },
             );
         };
@@ -498,9 +535,21 @@ mod tests {
         );
         assert_eq!(dispatch(300, "local"), Err("red_window_required"));
         install();
-        for sec in [299, 598, 897, 1196, 1495, 1794, 1799] {
+        assert_eq!(dispatch(240, "local"), Ok(()));
+        let status = |sec| a.status_at("id", || now + Duration::from_secs(sec));
+        assert_eq!(status(480)["remaining_ms"], 60_000);
+        assert_eq!(status(539)["remaining_ms"], 1_000);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| dispatch(540, "local"));
+            let second = s.spawn(|| dispatch(540, "local"));
+            assert_eq!(first.join().unwrap(), Err("red_window_required"));
+            assert_eq!(second.join().unwrap(), Err("red_window_required"));
+        });
+        install();
+        for sec in [299, 598, 897, 1196, 1495, 1740, 1799] {
             assert_eq!(dispatch(sec, "local"), Ok(()));
         }
+        assert_eq!(status(1799)["remaining_ms"], 1_000);
         assert_eq!(dispatch(1800, "local"), Err("red_window_required"));
     }
 }

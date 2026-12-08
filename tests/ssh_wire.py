@@ -140,6 +140,20 @@ def test(binary, root):
                             finally:
                                 ch.close()
                         continue
+                    if sv.command.startswith(b'/usr/bin/python3 -I -c ') and b'No mutation before the gateway' in sv.command:
+                        with ch.makefile('rb') as incoming, sp.Popen(
+                            ['/bin/sh', '-c', sv.command], cwd=root, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE
+                        ) as task:
+                            first = task.stdout.readline()
+                            if first == b'READY\n':
+                                ch.sendall(first)
+                                task.stdin.write(incoming.read(1))
+                            out, err = task.communicate(timeout=3)
+                            ch.sendall(out)
+                            ch.sendall_stderr(err)
+                            ch.send_exit_status(task.returncode)
+                            ch.close()
+                        continue
                     if sv.command.startswith(b'/usr/bin/python3 -I -c ') and b'# Fixed chunk transport;' in sv.command:
                         with ch.makefile('rb') as incoming:
                             r = sp.run(['/bin/sh', '-c', sv.command], cwd=root, input=incoming.read(), capture_output=True, timeout=3)
@@ -254,7 +268,7 @@ def test(binary, root):
         assert wid not in first['url']
         assert value('run', **script, window_id=wid)['reason'] == 'red_window_required'
         assert len(execs) == before_exec and not marker.exists()
-        assert value('run', **{**script, 'risk': 'green'})['reason'] == 'red_window_required'
+        assert value('run', **{**script, 'risk': 'green'})['reason'] == 'read_only_runtime_unavailable'
         browser(origin, first['url'], code(startup), expected=403)
         otp = next_code(startup)
         browser(origin, first['url'], otp, expected=403, origin_header='https://other.invalid')
@@ -275,21 +289,21 @@ def test(binary, root):
         assert editable.read_bytes()==b'one\r\nthree\r\n' and editable.stat().st_mode==mode
         assert edit(editable,digest,window_id=wid)['isError'] and editable.read_bytes()==b'one\r\nthree\r\n'
         print('edit allowlist, compare-and-replace, CRLF, mode preservation and stale rejection OK')
-        r = value('run', host='correct', risk='green', window_id=wid, language='python', source='import sys\nprint("中文")\nprint("stderr", file=sys.stderr)\nsys.exit(255)')
+        r = value('run', host='correct', risk='red', window_id=wid, language='python', source='import sys\nprint("中文")\nprint("stderr", file=sys.stderr)\nsys.exit(255)')
         assert (r['state'], r['exit_code'], r['stdout'], r['stderr']) == ('exited', 255, '中文\n', 'stderr\n'), r
-        r = value('run', host='correct', risk='green', window_id=wid, language='python', source='import os, signal\nos.kill(os.getpid(), signal.SIGTERM)')
+        r = value('run', host='correct', risk='red', window_id=wid, language='python', source='import os, signal\nos.kill(os.getpid(), signal.SIGTERM)')
         assert (r['state'], r['signal']) == ('signaled', 15), r
         parts = ['', '空 格', "'", '$HOME', 'line\nnext']
         r = value('run', host='correct', risk='red', window_id=wid,
                   argv=['/usr/bin/python3', '-c', 'import sys, json; print(json.dumps(sys.argv[1:]))', *parts])
         assert r['exit_code'] == 0 and json.loads(r['stdout']) == parts, r
-        r = value('run', host='correct', risk='green', window_id=wid, language='python', source='import os; os.write(1, b"a"*6143 + "中".encode() + b"z"*20000); os.write(2,b"err")')
+        r = value('run', host='correct', risk='red', window_id=wid, language='python', source='import os; os.write(1, b"a"*6143 + "中".encode() + b"z"*20000); os.write(2,b"err")')
         assert r['stdout'] == 'a' * 6143 and r['stdout_truncated'] and r['stderr'] == 'err', r['state']
         if Path('/usr/bin/node').is_file():
-            r = value('run', host='correct', risk='green', window_id=wid, language='js', source='console.log("JS 中文"); console.error("short stderr");')
+            r = value('run', host='correct', risk='red', window_id=wid, language='js', source='console.log("JS 中文"); console.error("short stderr");')
             assert (r['exit_code'], r['stdout'], r['stderr']) == (0, 'JS 中文\n', 'short stderr\n'), r
         else:
-            r = value('run', host='correct', risk='green', window_id=wid, language='js', source='console.log("JS 中文");')
+            r = value('run', host='correct', risk='red', window_id=wid, language='js', source='console.log("JS 中文");')
             assert (r['state'], r['reason']) == ('not_started', 'exec_failed'), r
             print('Node.js absent: tested missing-interpreter status, not JS success')
         occupied.set()
@@ -298,7 +312,7 @@ def test(binary, root):
         occupied.clear()
         lost_terminal.set()
         count = len(execs)
-        r = value('run', host='correct', risk='green', window_id=wid, language='python', source='print("ran")')
+        r = value('run', host='correct', risk='red', window_id=wid, language='python', source='print("ran")')
         assert r['state'] == 'unknown' and r['stdout'] == 'ran\n' and len(execs) == count + 1, r
         lost_terminal.clear()
         print('MCP auth and browser approval: identity, escaping/origin, no auto-run, replay, host scope, manual close OK')
@@ -315,7 +329,7 @@ def test(binary, root):
         assert sampled['system']['kernel'] == os.uname().release
         assert sampled['usage']['mem_total_kb'] > 0 and len(connections) == count
         assert value('hosts', host='correct')['hosts'][0]['usage'] == sampled['usage']
-        run = value('run', host='correct', risk='green', window_id=wid, language='python', source='print("中" * 6000, end="")')
+        run = value('run', host='correct', risk='red', window_id=wid, language='python', source='print("中" * 6000, end="")')
         count = len(execs)
         page = value('read', output_id=run['output_id'])
         rest = value('read', output_id=run['output_id'], offset=page['next_offset'])

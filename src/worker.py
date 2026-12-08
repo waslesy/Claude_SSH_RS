@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -19,8 +20,26 @@ def verify_limits():
         raise RuntimeError('required cgroup CPU, RAM, and swap limits are not effective')
 
 
+def verify_sandbox():
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+    if (os.getuid() == 0 or int(status['CapEff'], 16) != 0
+            or int(status['NoNewPrivs']) != 1 or int(status['Seccomp']) != 2):
+        raise RuntimeError('required identity or syscall restrictions are not effective')
+    for path in ('/', '/logs', '/run', '/dev/shm', '/sys/fs/cgroup'):
+        if not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise RuntimeError(f'required read-only mount not effective: {path}')
+    for path in Path('/logs').iterdir():
+        if not path.is_file() or not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise RuntimeError('log is not a read-only file mount')
+    with open('/proc/self/net/dev') as net:
+        if any(line.split(':')[0].strip() != 'lo' for line in list(net)[2:]):
+            raise RuntimeError('private network not effective')
+
+
 def main():
     verify_limits()
+    if sys.argv[1:] == ['sandbox']:
+        verify_sandbox()
     output = sys.stdout.buffer
     lock = threading.Lock()
 
@@ -42,9 +61,25 @@ def main():
     if not 0 <= expected <= 64 * 1024:
         return
     source = incoming.read(expected)
-    if len(source) != expected or incoming.read(1) != b'\x01':
-        return  # EOF after a partial upload is not authorization to run partial source.
+    if len(source) != expected:
+        return
     argv = spec['argv']
+    cwd = spec['cwd']
+    if (cwd is not None and (not os.path.isdir(cwd) or not os.access(cwd, os.X_OK))
+            or not shutil.which(argv[0], path=os.environ.get('PATH', os.defpath))):
+        send(b'T', json.dumps({'state': 'not_started', 'reason': 'exec_failed',
+                               'detail': 'executable or working directory unavailable'}).encode())
+        return
+    send(b'G')
+    if incoming.read(1) != b'\x01':
+        return  # EOF after a partial upload is not authorization to run partial source.
+    # The gateway keeps its input pipe open after GO. EOF terminates only this
+    # worker. systemd then stops its cgroup, including detached descendants.
+    def watch_owner():
+        if not os.read(incoming.fileno(), 1):
+            os._exit(125)
+
+    threading.Thread(target=watch_owner, daemon=True).start()
     try:
         child = subprocess.Popen(argv, cwd=spec['cwd'], stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
