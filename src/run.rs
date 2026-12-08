@@ -46,7 +46,7 @@ pub struct RunRequest {
         description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须提供有效 window_id。"
     )]
     risk: Risk,
-    window_id: Option<String>,
+    pub(crate) window_id: Option<String>,
     argv: Option<Vec<String>>,
     language: Option<Language>,
     source: Option<String>,
