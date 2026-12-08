@@ -46,6 +46,7 @@ struct TotpRequest {
     action: TotpAction,
     host: Option<String>,
     summary: Option<String>,
+    #[schemars(skip)]
     window_id: Option<String>,
 }
 
@@ -91,6 +92,7 @@ pub(crate) struct EditRequest {
     pub host: String,
     pub path: String,
     pub sha256: String,
+    #[schemars(skip)]
     pub window_id: Option<String>,
     pub old: String,
     pub new: String,
@@ -195,7 +197,7 @@ impl ClaudeSsh {
     )]
     async fn run(
         &self,
-        Parameters(q): Parameters<crate::run::RunRequest>,
+        Parameters(mut q): Parameters<crate::run::RunRequest>,
         cancelled: tokio_util::sync::CancellationToken,
     ) -> Result<Json<serde_json::Value>, String> {
         let host = self
@@ -207,6 +209,9 @@ impl ClaudeSsh {
         let (Some(auth), Some(cfg), true) = (&self.auth, &host.ssh, host.run_enabled) else {
             return Ok(Json(crate::run::not_started(&q.host, "run_disabled")));
         };
+        if q.window_id.is_none() {
+            q.window_id = auth.active_window_id(&q.host);
+        }
         let window_id = q.window_id.clone();
         let mut result = crate::run::execute(
             auth,
@@ -257,7 +262,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，已有该主机的 window_id 时直接复用，状态不确定先 status；仅缺窗或过期时再向用户要码，用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id。"
+        description = "按 host 验码、查询或关闭红窗。已有红窗时直接操作，网关自动使用。状态不明先用 status 查询。缺窗或过期时，说明主机、动作与回退，用 verify 提交 host、summary 和用户提供的 6 位 code。"
     )]
     async fn totp(
         &self,
@@ -276,17 +281,27 @@ impl ClaudeSsh {
                 }
                 auth.open_window(host, summary, code).map(Json).map_err(str::to_owned)
             }
+            (TotpAction::Status, Some(host), None, None, None) => {
+                let id = auth.active_window_id(&host);
+                Ok(Json(auth.status(id.as_deref().unwrap_or_default())))
+            }
             (TotpAction::Status, None, None, Some(id), None) => Ok(Json(auth.status(&id))),
+            (TotpAction::Close, Some(host), None, None, None) => {
+                if let Some(id) = auth.active_window_id(&host) {
+                    auth.close(&id);
+                }
+                Ok(Json(auth.status("")))
+            }
             (TotpAction::Close, None, None, Some(id), None) => {
                 auth.close(&id);
                 Ok(Json(auth.status(&id)))
             }
-            _ => Err("verify 需要 host、summary 和 code；status/close 只需要 window_id".into()),
+            _ => Err("verify 需要 host、summary 和 code；status/close 只需要 host".into()),
         }
     }
 
     #[tool(
-        description = "仅编辑主机配置 editable_files 明确许可的普通文件；须提供该主机的有效红窗。sha256 为当前文件内容摘要，old 必须唯一。"
+        description = "仅编辑主机配置 editable_files 明确许可的普通文件；网关自动使用该主机的有效红窗。sha256 为当前文件内容摘要，old 必须唯一。"
     )]
     async fn edit_file(
         &self,
@@ -304,7 +319,8 @@ impl ClaudeSsh {
         let cfg = host.ssh.as_ref().ok_or("未配置 SSH")?;
         let _permit = self.read_slots.try_acquire().map_err(|_| "繁忙，未执行")?;
         let auth = self.auth.as_ref().ok_or("red_window_required")?;
-        let id = q.window_id.as_deref().unwrap_or_default();
+        let window_id = q.window_id.clone().or_else(|| auth.active_window_id(&q.host));
+        let id = window_id.as_deref().unwrap_or_default();
         if !auth.is_active(id, &q.host) {
             return Err("red_window_required".into());
         }
@@ -448,7 +464,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH：列出、搜索、读取；只在显式许可的路径编辑。同主机红窗复用 window_id，按 remaining_seconds 读取剩余秒数；受保护操作实际启动后续期至 300 秒，开窗满 1800 秒到期。普通读取、状态查询不续期。状态不明先查 totp status，缺窗或过期才请用户提供新码。")
+            .with_instructions("Claude-SSH：列出、搜索、读取；只在显式许可的路径编辑。网关按主机自动使用有效红窗，按 remaining_seconds 读取剩余秒数；受保护操作实际启动后续期至 300 秒，开窗满 1800 秒到期。普通读取、状态查询不续期。状态不明用 host 查 totp status，缺窗或过期才请用户提供新码。")
     }
 }
 
