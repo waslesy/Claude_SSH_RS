@@ -35,7 +35,6 @@ pub struct ClaudeSsh {
 #[serde(rename_all = "lowercase")]
 enum TotpAction {
     Verify,
-    Open,
     Status,
     Close,
 }
@@ -258,7 +257,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，已有该主机的 window_id 时直接复用，状态不确定先 status；仅缺窗或过期时再向用户要码，用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id；open 保留网页审批。"
+        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，已有该主机的 window_id 时直接复用，状态不确定先 status；仅缺窗或过期时再向用户要码，用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id。"
     )]
     async fn totp(
         &self,
@@ -266,8 +265,7 @@ impl ClaudeSsh {
     ) -> Result<Json<serde_json::Value>, String> {
         let auth = self.auth.as_ref().ok_or("未配置红窗")?;
         match (q.action, q.host, q.summary, q.window_id, q.code.as_deref()) {
-            (TotpAction::Open, Some(host), Some(summary), None, None)
-            | (TotpAction::Verify, Some(host), Some(summary), None, Some(_)) => {
+            (TotpAction::Verify, Some(host), Some(summary), None, Some(code)) => {
                 if !self
                     .config
                     .hosts
@@ -276,17 +274,14 @@ impl ClaudeSsh {
                 {
                     return Err("该别名不存在或未配置 SSH".into());
                 }
-                match q.code.as_deref() {
-                    Some(code) => auth.open_window(host, summary, Some(code)),
-                    None => auth.request(host, summary),
-                }.map(Json).map_err(str::to_owned)
+                auth.open_window(host, summary, code).map(Json).map_err(str::to_owned)
             }
             (TotpAction::Status, None, None, Some(id), None) => Ok(Json(auth.status(&id))),
             (TotpAction::Close, None, None, Some(id), None) => {
                 auth.close(&id);
                 Ok(Json(auth.status(&id)))
             }
-            _ => Err("verify 需要 host、summary 和 code；open 需要 host 和 summary；status/close 只需要 window_id".into()),
+            _ => Err("verify 需要 host、summary 和 code；status/close 只需要 window_id".into()),
         }
     }
 
