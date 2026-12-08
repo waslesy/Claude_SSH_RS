@@ -264,7 +264,7 @@ impl Auth {
             },
         );
         let Some(key) = key else {
-            return Ok(serde_json::json!({"state":"active","window_id":id,"remaining_ms":IDLE.as_millis()}));
+            return Ok(serde_json::json!({"state":"active","window_id":id,"remaining_seconds":IDLE.as_secs(),"remaining_ms":IDLE.as_millis()}));
         };
         Ok(
             serde_json::json!({"state":"pending", "window_id":id, "url":format!("{}/approve/{key}", self.origin), "request_ttl_seconds":PENDING.as_secs()}),
@@ -280,8 +280,10 @@ impl Auth {
         let Some(w) = store.windows.get(id) else {
             return serde_json::json!({"state":"closed_or_expired"});
         };
+        let remaining = w.expiry().duration_since(now);
         serde_json::json!({"state": if w.active.is_some() {"active"} else {"pending"}, "host":w.host,
-            "remaining_ms":w.expiry().duration_since(now).as_millis()})
+            "remaining_seconds":remaining.as_nanos().div_ceil(1_000_000_000) as u64,
+            "remaining_ms":remaining.as_millis()})
     }
     pub fn close(&self, id: &str) {
         if let Some(w) = self.store.lock().unwrap().windows.remove(id) {
@@ -573,6 +575,7 @@ mod tests {
         install();
         assert_eq!(dispatch(240, "local"), Ok(()));
         let status = |sec| a.status_at("id", || now + Duration::from_secs(sec));
+        assert_eq!(status(480)["remaining_seconds"], 60);
         assert_eq!(status(480)["remaining_ms"], 60_000);
         assert_eq!(status(539)["remaining_ms"], 1_000);
         std::thread::scope(|s| {
