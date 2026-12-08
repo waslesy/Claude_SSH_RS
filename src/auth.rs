@@ -219,7 +219,7 @@ impl Auth {
         let mut store = self.store.lock().unwrap();
         let now = Instant::now();
         store.prune(now);
-        if store.windows.len() >= MAX_WINDOWS {
+        if store.windows.len() >= MAX_WINDOWS && !store.windows.values().any(|w| w.host == host) {
             return Err("授权窗口已达上限，请先关闭不再使用的窗口");
         }
         store.consume(&self.secret, now, counter(), code).map_err(|status| {
@@ -230,8 +230,19 @@ impl Auth {
             }
         })?;
         tracing::info!(%host, "red window approved");
-        store.windows.insert(id.clone(), Window { host, active: Active::new(now) });
-        Ok(serde_json::json!({"state":"active","window_id":id,"remaining_seconds":IDLE.as_secs()}))
+        store.windows.retain(|_, window| window.host != host);
+        let response = serde_json::json!({
+            "state": "active",
+            "host": host,
+            "remaining_seconds": IDLE.as_secs(),
+        });
+        store.windows.insert(id, Window { host, active: Active::new(now) });
+        Ok(response)
+    }
+    pub fn active_window_id(&self, host: &str) -> Option<String> {
+        let mut store = self.store.lock().unwrap();
+        store.prune(Instant::now());
+        store.windows.iter().find(|(_, window)| window.host == host).map(|(id, _)| id.clone())
     }
     pub fn status(&self, id: &str) -> serde_json::Value {
         self.status_at(id, Instant::now)
@@ -341,13 +352,18 @@ mod tests {
         assert!(open("invalid").is_err());
         assert!(a.store.lock().unwrap().windows.is_empty());
         let result = open(&code).unwrap();
-        let id = result["window_id"].as_str().unwrap();
+        let id = a.active_window_id("host").unwrap();
+        assert!(result.get("window_id").is_none());
         assert_eq!(result["state"], "active");
         assert_eq!(result["remaining_seconds"], 300);
-        assert!(a.is_active(id, "host"));
-        assert!(!a.is_active(id, "other"));
+        assert!(a.is_active(&id, "host"));
+        assert!(a.active_window_id("other").is_none());
+        assert!(!a.is_active(&id, "other"));
         assert!(open(&code).is_err());
         assert_eq!(a.store.lock().unwrap().windows.len(), 1);
+        a.close(&id);
+        assert!(a.active_window_id("host").is_none());
+        assert!(a.dispatch(&id, "host", || Ok(())).is_err());
     }
 
     #[test]
