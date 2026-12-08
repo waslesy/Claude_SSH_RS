@@ -34,6 +34,7 @@ pub struct ClaudeSsh {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 enum TotpAction {
+    Verify,
     Open,
     Status,
     Close,
@@ -42,6 +43,7 @@ enum TotpAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TotpRequest {
+    code: Option<String>,
     action: TotpAction,
     host: Option<String>,
     summary: Option<String>,
@@ -252,15 +254,16 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，再用 open 生成网页；网页只开窗，不重试任何旧请求。"
+        description = "申请、查看或关闭 SSH 红灯窗口。先向主人说明主机、动作与回退，优先用 verify 提交 host、summary 和用户提供的 6 位 code，成功返回 window_id；open 保留网页审批。"
     )]
     async fn totp(
         &self,
         Parameters(q): Parameters<TotpRequest>,
     ) -> Result<Json<serde_json::Value>, String> {
         let auth = self.auth.as_ref().ok_or("未配置红窗")?;
-        match (q.action, q.host, q.summary, q.window_id) {
-            (TotpAction::Open, Some(host), Some(summary), None) => {
+        match (q.action, q.host, q.summary, q.window_id, q.code.as_deref()) {
+            (TotpAction::Open, Some(host), Some(summary), None, None)
+            | (TotpAction::Verify, Some(host), Some(summary), None, Some(_)) => {
                 if !self
                     .config
                     .hosts
@@ -269,14 +272,17 @@ impl ClaudeSsh {
                 {
                     return Err("该别名不存在或未配置 SSH".into());
                 }
-                auth.request(host, summary).map(Json).map_err(str::to_owned)
+                match q.code.as_deref() {
+                    Some(code) => auth.open_window(host, summary, Some(code)),
+                    None => auth.request(host, summary),
+                }.map(Json).map_err(str::to_owned)
             }
-            (TotpAction::Status, None, None, Some(id)) => Ok(Json(auth.status(&id))),
-            (TotpAction::Close, None, None, Some(id)) => {
+            (TotpAction::Status, None, None, Some(id), None) => Ok(Json(auth.status(&id))),
+            (TotpAction::Close, None, None, Some(id), None) => {
                 auth.close(&id);
                 Ok(Json(auth.status(&id)))
             }
-            _ => Err("open 需要 host 和 summary；status/close 只需要 window_id".into()),
+            _ => Err("verify 需要 host、summary 和 code；open 需要 host 和 summary；status/close 只需要 window_id".into()),
         }
     }
 
