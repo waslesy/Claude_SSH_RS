@@ -43,9 +43,10 @@ enum Risk {
 pub struct RunRequest {
     pub host: String,
     #[schemars(
-        description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须提供有效 window_id。"
+        description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须先为该主机开红窗，网关自动使用。"
     )]
     risk: Risk,
+    #[schemars(skip)]
     pub(crate) window_id: Option<String>,
     argv: Option<Vec<String>>,
     language: Option<Language>,
