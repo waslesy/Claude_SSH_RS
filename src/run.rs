@@ -24,53 +24,55 @@ const PREVIEW: usize = 6 * 1024; // Per stream, measured in original bytes.
 const MAX_SOURCE: usize = 64 * 1024;
 const RETURN_MARGIN_MS: u64 = 1800;
 
-#[derive(Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Language {
+pub enum Language {
     Python,
     Js,
     Shell,
-}
-#[derive(Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Risk {
-    Green,
-    Yellow,
-    Red,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
     pub host: String,
-    #[schemars(
-        description = "固定只读 argv 和已配置沙箱的脚本支持 green。高权限操作须先为该主机开红窗，网关自动使用。"
-    )]
-    risk: Risk,
     #[serde(default)]
-    #[schemars(description = "仅在用户明确确认黄色操作后设为 true。")]
-    confirm_yellow: bool,
+    #[schemars(description = "仅当服务端把该操作判为黄色、且用户已明确确认后设为 true。")]
+    pub confirm_yellow: bool,
     #[schemars(skip)]
     pub(crate) window_id: Option<String>,
-    argv: Option<Vec<String>>,
-    language: Option<Language>,
-    source: Option<String>,
-    cwd: Option<String>,
-    timeout_ms: Option<u64>,
+    #[schemars(description = "字面量参数向量，程序名放第一个元素。")]
+    pub argv: Option<Vec<String>>,
+    #[schemars(description = "配合 source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。")]
+    pub language: Option<Language>,
+    #[schemars(description = "脚本源码，与 language 成对使用；上限 64 KiB。")]
+    pub source: Option<String>,
+    #[schemars(description = "远端绝对工作目录；默认登录目录。")]
+    pub cwd: Option<String>,
+    #[schemars(description = "毫秒；默认 30000，范围 3000–300000。")]
+    pub timeout_ms: Option<u64>,
 }
 
 struct Task {
     deadline: Instant,
     input: Vec<u8>,
-    red: bool,
+    level: crate::classify::Level,
     sandboxed: bool,
+}
+
+fn valid_argv(argv: &[String]) -> bool {
+    !argv.is_empty()
+        && argv.len() <= 64
+        && !argv[0].is_empty()
+        && !argv[0].starts_with('-')
+        && argv.iter().all(|arg| !arg.contains('\0') && arg.len() <= 4096)
 }
 
 impl RunRequest {
     fn prepare(&self, now: Instant) -> Result<Task, &'static str> {
-        let budget = self.timeout_ms.unwrap_or(20_000);
-        if !(3000..=25_000).contains(&budget) {
-            return Err("timeout_ms 必须在 3000–25000 内");
+        let budget = self.timeout_ms.unwrap_or(30_000);
+        if !(3000..=300_000).contains(&budget) {
+            return Err("timeout_ms 必须在 3000–300000 内");
         }
         if self
             .cwd
@@ -79,46 +81,34 @@ impl RunRequest {
         {
             return Err("cwd 必须为绝对路径");
         }
-        let (args, source, red) = match (&self.argv, &self.language, &self.source) {
-            (Some(a), None, None)
-                if !a.is_empty()
-                    && a.len() <= 64
-                    && !a[0].is_empty()
-                    && !a[0].starts_with('-')
-                    && a.iter().all(|s| !s.contains('\0')) =>
-            {
-                let mut args: Vec<_> = a.iter().map(String::as_str).collect();
-                let fixed_program = match args.as_slice() {
-                    ["ps" | "/usr/bin/ps"] => Some("/usr/bin/ps"),
-                    ["ps" | "/usr/bin/ps", "-e" | "-A"] => Some("/usr/bin/ps"),
-                    ["free" | "/usr/bin/free"] | ["free" | "/usr/bin/free", "-h" | "-m"] => Some("/usr/bin/free"),
-                    ["df" | "/usr/bin/df"] | ["df" | "/usr/bin/df", "-h" | "-k" | "-T" | "-hT"] => Some("/usr/bin/df"),
-                    ["df" | "/usr/bin/df", "/"] | ["df" | "/usr/bin/df", "-h" | "-k" | "-T" | "-hT", "/"] => Some("/usr/bin/df"),
-                    _ => None,
-                };
-                let fixed_query = self.cwd.is_none() && fixed_program.is_some();
-                if fixed_query {
-                    args[0] = fixed_program.unwrap();
+        let (args, source, sandboxed, level) = match (&self.argv, &self.language, &self.source) {
+            (Some(a), None, None) if valid_argv(a) => {
+                let mut args = a.clone();
+                if let Some(program) = absolute(&args[0]) {
+                    args[0] = program;
                 }
-                let existing_query = self.cwd.is_none() && match args.as_slice() {
-                    ["/usr/bin/id" | "/usr/bin/uname"] => true,
-                    _ => false,
-                };
-                (args, "", !(fixed_query || existing_query))
+                let level = crate::classify::grade(&args[0], &args[1..]);
+                (args, String::new(), false, level)
             }
             (None, Some(lang), Some(src)) if src.len() <= MAX_SOURCE && !src.contains('\0') => {
+                // The sandbox is the constraint: no network, read-only system, only /logs.
                 let args = match lang {
                     Language::Python => vec!["/usr/bin/python3", "-I", "-"],
                     Language::Js => vec!["/usr/bin/node", "--max-old-space-size=96", "-"],
                     Language::Shell => vec!["/bin/sh", "-s"],
                 };
-                (args, src.as_str(), false)
+                (
+                    args.into_iter().map(str::to_owned).collect(),
+                    src.clone(),
+                    true,
+                    crate::classify::Level::Green,
+                )
             }
             _ => return Err("使用 argv 或 language + source，二选一；源码上限 64 KiB"),
         };
         let spec =
             serde_json::to_vec(&json!({"argv":args,"cwd":self.cwd,"source_len":source.len()}))
-                .unwrap();
+                .map_err(|_| "参数无法序列化")?;
         if spec.len() > 12 * 1024 {
             return Err("参数过长");
         }
@@ -128,14 +118,49 @@ impl RunRequest {
         Ok(Task {
             deadline: now + Duration::from_millis(budget),
             input,
-            red: red || self.risk == Risk::Red,
-            sandboxed: self.language.is_some() && self.risk != Risk::Red,
+            level,
+            sandboxed,
         })
     }
 }
 
+/// Resolve the fixed inspectors so the remote never depends on PATH lookup.
+fn absolute(program: &str) -> Option<String> {
+    let name = program.strip_prefix("/usr/bin/").unwrap_or(program);
+    matches!(name, "ps" | "free" | "df" | "id" | "uname").then(|| format!("/usr/bin/{name}"))
+}
+
 pub fn not_started(host: &str, reason: &str) -> Value {
     json!({"host":host,"state":"not_started","reason":reason})
+}
+
+/// A refused or aborted run still reports the server-side grade and one summary line.
+fn blocked(host: &str, level: crate::classify::Level, reason: &str) -> Value {
+    let mut value = not_started(host, reason);
+    value["risk"] = json!(level.name());
+    value["hud"] = json!(format!("{host} {} · not_started · {reason}", level.name()));
+    value
+}
+
+/// The single header line every `run` result carries.
+fn one_line(host: &str, level: crate::classify::Level, v: &Value, start: Instant) -> String {
+    let elapsed = start.elapsed().as_millis();
+    let level = level.name();
+    match v["state"].as_str().unwrap_or_default() {
+        "exited" => format!(
+            "{host} {level} · exit {} · {} 行 · {elapsed}ms",
+            v["exit_code"].as_u64().unwrap_or_default(),
+            v["stdout"].as_str().map_or(0, |text| text.lines().count()),
+        ),
+        "signaled" => format!(
+            "{host} {level} · 信号 {} · {elapsed}ms",
+            v["signal"].as_u64().unwrap_or_default()
+        ),
+        state => format!(
+            "{host} {level} · {state} · {}",
+            v["reason"].as_str().unwrap_or("-")
+        ),
+    }
 }
 
 pub struct Admission {
@@ -150,8 +175,10 @@ impl Admission {
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     auth: &Auth,
+    session: &str,
     pool: &Pool,
     global: &Admission,
     cancelled: &tokio_util::sync::CancellationToken,
@@ -167,46 +194,56 @@ pub async fn execute(
     let task = q.prepare(start)?;
     let sandbox = if task.sandboxed {
         let Some(profile) = profile else {
-            return Ok(not_started(host, "read_only_runtime_unavailable"));
+            return Ok(blocked(host, task.level, "read_only_runtime_unavailable"));
         };
         Some(profile)
     } else {
         None
     };
     let id = q.window_id.as_deref().unwrap_or_default();
-    let yellow = !task.red && q.risk == Risk::Yellow;
-    // Reject before opening any SSH channel. Recheck just before GO.
-    if task.red && !auth.is_active(id, host) {
-        return Ok(not_started(host, "red_window_required"));
+    let red = task.level == crate::classify::Level::Red;
+    let yellow = task.level == crate::classify::Level::Yellow;
+    // A red operation needs an installed seed; without one it cannot be authorized at all.
+    if red && !auth.installed() {
+        return Ok(blocked(host, task.level, "totp_not_configured"));
     }
-    if yellow && !auth.yellow(host, q.confirm_yellow) {
-        return Ok(not_started(host, "yellow_confirmation_required"));
+    // Without a per-client session there is no window to consult: refuse rather
+    // than fall back to a window shared by the whole account.
+    if (red || yellow) && session.is_empty() {
+        return Ok(blocked(host, task.level, "client_identity_required"));
+    }
+    // Reject before opening any SSH channel. Recheck just before GO.
+    if red && !auth.is_active(id, session, host) {
+        return Ok(blocked(host, task.level, "red_window_required"));
+    }
+    if yellow && !auth.yellow(&crate::auth::Scope::new(session, host), q.confirm_yellow) {
+        return Ok(blocked(host, task.level, "yellow_confirmation_required"));
     }
 
     let reserve = Duration::from_millis(RETURN_MARGIN_MS);
     let setup_deadline = task.deadline - reserve;
     let _slot = tokio::select! {biased;
-        _=cancelled.cancelled()=>return Ok(not_started(host,"cancelled")),
-        _=tokio::time::sleep_until(setup_deadline)=>return Ok(not_started(host,"setup_timeout")),
+        _=cancelled.cancelled()=>return Ok(blocked(host, task.level, "cancelled")),
+        _=tokio::time::sleep_until(setup_deadline)=>return Ok(blocked(host, task.level, "setup_timeout")),
         p=global.active.acquire()=>p.map_err(|_|"执行队列已关闭")?,
     };
-    if task.red && !auth.is_active(id, host) {
-        return Ok(not_started(host, "red_window_required"));
+    if red && !auth.is_active(id, session, host) {
+        return Ok(blocked(host, task.level, "red_window_required"));
     }
-    let socket = match tokio::select! {biased;_=cancelled.cancelled()=>return Ok(not_started(host,"cancelled")),s=pool.socket(host,config,setup_deadline)=>s}
+    let socket = match tokio::select! {biased;_=cancelled.cancelled()=>return Ok(blocked(host, task.level, "cancelled")),s=pool.socket(host,config,setup_deadline)=>s}
     {
         Ok(s) => s,
         Err(e) => {
-            return Ok(
-                json!({"host":host,"state":"not_started","reason":"ssh_connect_failed","detail":e}),
-            );
+            let mut value = blocked(host, task.level, "ssh_connect_failed");
+            value["detail"] = json!(e);
+            return Ok(value);
         }
     };
     let runtime_ms = setup_deadline
         .saturating_duration_since(Instant::now())
         .as_millis();
     if runtime_ms < 100 {
-        return Ok(not_started(host, "setup_timeout"));
+        return Ok(blocked(host, task.level, "setup_timeout"));
     }
     // No user-provided text appears in this command. The fixed unit serializes even
     // across HTTP disconnects; its RuntimeMaxSec includes the worker's stdin wait.
@@ -220,14 +257,14 @@ pub async fn execute(
         if sandbox.is_some() { " sandbox" } else { "" }
     );
     if cancelled.is_cancelled() {
-        return Ok(not_started(host, "cancelled"));
+        return Ok(blocked(host, task.level, "cancelled"));
     }
     let mut child = match ssh::channel(socket, config, &cmd)
         .stdin(Stdio::piped())
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return Ok(not_started(host, "ssh_launch_failed")),
+        Err(_) => return Ok(blocked(host, task.level, "ssh_launch_failed")),
     };
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
@@ -263,10 +300,10 @@ pub async fn execute(
             let go = tokio::select! { biased;
                 _ = cancelled.cancelled() => Ok(Err("cancelled")),
                 result = timeout_at(setup_deadline, async {
-                    if task.red {
-                        auth.send_go(id, host, &mut stdin).await
+                    if red {
+                        auth.send_go(id, session, host, &mut stdin).await
                     } else if yellow {
-                        auth.send_yellow_go(host, &mut stdin).await
+                        auth.send_yellow_go(&crate::auth::Scope::new(session, host), &mut stdin).await
                     } else {
                         stdin.write_all(&[1]).await.map_err(|_| "ssh_stream_closed")
                     }
@@ -315,15 +352,15 @@ pub async fn execute(
             } else {
                 before_go
             };
-            let mut v = not_started(host, reason);
+            let mut v = blocked(host, task.level, reason);
             if !text.is_empty() {
                 v["detail"] = json!(text);
             }
             v
         }
-        Some(Err(_)) if !sent => not_started(host, "setup_timeout"),
-        Some(Ok(_)) if !sent => not_started(host, before_go),
-        None if !sent => not_started(host, "cancelled"),
+        Some(Err(_)) if !sent => blocked(host, task.level, "setup_timeout"),
+        Some(Ok(_)) if !sent => blocked(host, task.level, before_go),
+        None if !sent => blocked(host, task.level, "cancelled"),
         _ => json!({"state":"unknown", "reason":"no_confirmed_terminal_state"}),
     };
     if result_is_unknown(&response) {
@@ -336,11 +373,12 @@ pub async fn execute(
     out.truncated |= progress::fold(out.retained.memory(), &mut out.data, PREVIEW);
     err.truncated |= progress::fold(err.retained.memory(), &mut err.data, PREVIEW);
     response["host"] = json!(host);
-    response["risk"] = json!(if task.red { "red" } else if yellow { "yellow" } else { "green" });
+    response["risk"] = json!(task.level.name());
     response["stdout"] = json!(out.text());
     response["stderr"] = json!(err.text());
     response["stdout_truncated"] = json!(out.truncated);
     response["stderr_truncated"] = json!(err.truncated);
+    response["hud"] = json!(one_line(host, task.level, &response, start));
     if out.truncated || err.truncated {
         let incomplete = result_is_unknown(&response);
         let missing = [
@@ -349,7 +387,7 @@ pub async fn execute(
         ];
         response["stdout_partial"] = json!(missing[0]);
         response["stderr_partial"] = json!(missing[1]);
-        match cache.insert(out.retained, err.retained, missing, task.red.then(|| host.clone())) {
+        match cache.insert(out.retained, err.retained, missing, red.then(|| host.clone())) {
             Ok(id) => response["output_id"] = json!(id),
             Err(_) => response["output_cache_unavailable"] = json!(true),
         }
@@ -491,69 +529,83 @@ mod tests {
         assert_eq!(diag.text(), "z".repeat(PREVIEW));
     }
     #[test]
-    fn fixed_queries_and_yellow_sandbox_preserve_the_risk_floor() {
-        let prepare = |risk, argv| {
-            serde_json::from_value::<RunRequest>(json!({"host":"fixture","risk":risk,"argv":argv,
-                "confirm_yellow":true})).unwrap().prepare(Instant::now()).unwrap()
-        };
-        for (args, program) in [
-            (vec!["ps", "-e"], "/usr/bin/ps"),
-            (vec!["free", "-h"], "/usr/bin/free"),
-            (vec!["df", "-h", "/"], "/usr/bin/df"),
-        ] {
-            let task = prepare("green", args);
-            assert!(!task.red);
-            let spec: Value = serde_json::from_slice(&task.input[4..]).unwrap();
-            assert_eq!(spec["argv"][0], program);
-        }
-        for args in [vec!["/opt/test/ps"], vec!["ps", "-eo", "args"], vec!["df", "-h", "/fixture/private"], vec!["/usr/bin/sha256sum", "--", "/fixture/private"]] {
-            assert!(prepare("yellow", args).red);
-        }
-        let task = serde_json::from_value::<RunRequest>(json!({"host":"fixture","risk":"yellow",
-            "language":"python","source":"print(1)"})).unwrap().prepare(Instant::now()).unwrap();
-        assert!(task.sandboxed && !task.red);
-    }
-
-    #[test]
-    fn risk_floor_and_invalid_terminal() {
-        let prepare = |v| {
+    fn server_side_grading_replaces_the_caller_risk_field() {
+        let task = |v: Value| {
             serde_json::from_value::<RunRequest>(v)
                 .unwrap()
                 .prepare(Instant::now())
                 .unwrap()
-                .red
         };
-        assert!(prepare(
-            json!({"host":"local","risk":"green","argv":["/usr/bin/systemctl","restart","example.service"]})
-        ));
-        assert!(!prepare(
-            json!({"host":"local","risk":"green","argv":["/usr/bin/id"]})
-        ));
+        for args in [
+            json!(["ps", "-e"]),
+            json!(["free", "-h"]),
+            json!(["df", "-h", "/"]),
+        ] {
+            let task = task(json!({"host":"fixture","argv":args}));
+            assert_eq!(task.level, crate::classify::Level::Green);
+            assert!(!task.sandboxed);
+            let spec: Value = serde_json::from_slice(&task.input[4..]).unwrap();
+            assert!(spec["argv"][0].as_str().unwrap().starts_with("/usr/bin/"));
+        }
+        for (argv, level) in [
+            (json!(["rm", "-rf", "/tmp/x"]), crate::classify::Level::Red),
+            (json!(["/tmp/private"]), crate::classify::Level::Red),
+            (json!(["cp", "/tmp/a", "/tmp/b"]), crate::classify::Level::Yellow),
+            (json!(["frobnicate", "--payload", "x"]), crate::classify::Level::Yellow),
+        ] {
+            assert_eq!(task(json!({"host":"fixture","argv":argv})).level, level);
+        }
+        // The request no longer carries a risk field at all.
+        assert!(serde_json::from_value::<RunRequest>(
+            json!({"host":"fixture","risk":"green","argv":["id"]})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sandboxed_scripts_are_green_because_the_sandbox_is_the_constraint() {
         for language in ["python", "js", "shell"] {
-            let task = |risk| {
-                serde_json::from_value::<RunRequest>(json!({
-                    "host":"local", "risk":risk, "language":language, "source":""
-                }))
+            let task = serde_json::from_value::<RunRequest>(json!({
+                "host":"local", "language":language, "source":""
+            }))
+            .unwrap()
+            .prepare(Instant::now())
+            .unwrap();
+            assert!(task.sandboxed);
+            assert_eq!(task.level, crate::classify::Level::Green);
+        }
+        let long = "x".repeat(MAX_SOURCE + 1);
+        assert!(serde_json::from_value::<RunRequest>(json!({
+            "host":"local", "language":"python", "source":long
+        }))
+        .unwrap()
+        .prepare(Instant::now())
+        .is_err());
+    }
+
+    #[test]
+    fn timeout_defaults_to_thirty_seconds_within_bounds() {
+        let budget = |v: Value| {
+            serde_json::from_value::<RunRequest>(v)
                 .unwrap()
                 .prepare(Instant::now())
-                .unwrap()
-            };
-            assert!(task("green").sandboxed && !task("green").red);
-            assert!(task("red").red && !task("red").sandboxed);
-        }
-        for argv in [
-            json!(["id"]),
-            json!(["/usr/bin/id", "-u"]),
-            json!(["/tmp/id"]),
-        ] {
-            assert!(prepare(json!({"host":"local","risk":"green","argv":argv})));
-        }
-        assert!(prepare(
-            json!({"host":"local","risk":"red","argv":["/usr/bin/id"]})
-        ));
-        assert!(prepare(
-            json!({"host":"local","risk":"green","cwd":"/tmp","argv":["/usr/bin/id"]})
-        ));
+                .map(|task| task.deadline)
+        };
+        let base = Instant::now();
+        let deadline = budget(json!({"host":"local","argv":["id"],"timeout_ms":300_000}))
+            .unwrap()
+            .duration_since(base);
+        assert!(deadline >= Duration::from_secs(299));
+        assert!(budget(json!({"host":"local","argv":["id"],"timeout_ms":2000})).is_err());
+        assert!(budget(json!({"host":"local","argv":["id"],"timeout_ms":300_001})).is_err());
+        let default = budget(json!({"host":"local","argv":["id"]}))
+            .unwrap()
+            .duration_since(base);
+        assert!(default >= Duration::from_secs(29) && default <= Duration::from_secs(31));
+    }
+
+    #[test]
+    fn invalid_terminal_states_are_rejected() {
         assert!(terminal(br#"{"state":"signaled"}"#).is_err());
         assert!(terminal(br#"{"state":"exited","exit_code":255}"#).is_ok());
     }

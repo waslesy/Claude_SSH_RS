@@ -14,6 +14,10 @@ pub struct Config {
     pub listen: String,
     #[serde(default)]
     pub queue_runs: bool,
+    /// Opt-in: mint a server-side logical session (`Mcp-Session-Id`) per client.
+    /// Off by default because it also changes the response framing to SSE.
+    #[serde(default)]
+    pub stateful_sessions: bool,
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
     pub auth: Option<crate::auth::AuthConfig>,
@@ -105,6 +109,7 @@ impl Default for Config {
         Self {
             listen: default_listen(),
             queue_runs: false,
+            stateful_sessions: false,
             auth: None,
             hosts: DEFAULT_ALIASES
                 .iter()

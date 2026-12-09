@@ -14,7 +14,7 @@ try:
         if start<0 or text.find(old,start+1)>=0:sys.exit(47)
         result=(text[:start]+new+text[start+len(old):]).encode('utf-8')
         line=text.count('\n',0,start)+1
-            # No mutation before the gateway rechecks the window and sends GO.
+            # No mutation before the gateway sends GO.
         print('READY', flush=True)
         if sys.stdin.buffer.read(1) != b'\x01':
             sys.exit(48)

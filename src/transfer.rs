@@ -33,24 +33,20 @@ const PENDING: Duration = Duration::from_secs(600);
 const SESSION: Duration = Duration::from_secs(3600);
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Direction {
+pub enum Direction {
     Upload,
     Download,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    host: String,
-    path: String,
-    direction: Direction,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalDownload {
-    host: String,
-    remote_path: String,
-    local_path: std::path::PathBuf,
-    code: String,
+    pub host: String,
+    pub path: String,
+    pub direction: Direction,
+    #[schemars(description = "仅本机 stdio：把远端文件保存到这个本机绝对路径；须同时给 code。")]
+    pub local_path: Option<std::path::PathBuf>,
+    #[schemars(description = "仅本机 stdio 保存时必需：用户提供的 6 位 TOTP 码。")]
+    pub code: Option<String>,
 }
 
 struct Ticket {
@@ -92,6 +88,9 @@ impl Transfers {
         }
     }
     pub fn issue(&self, q: Request) -> Result<Value, String> {
+        if q.local_path.is_some() {
+            return Err("本机保存不走链接兑换；去掉 local_path 或改用本机保存参数".into());
+        }
         let ssh = self.allowed_path(&q.host, &q.path, q.direction)?.clone();
         let key = pending_id()?;
         let mut pw = [0; 16];
@@ -155,23 +154,24 @@ impl Transfers {
         Ok(ssh)
     }
 
-    pub async fn save_local(&self, q: LocalDownload) -> Result<Value, String> {
+    pub async fn save_local(&self, q: Request) -> Result<Value, String> {
         use sha2::{Digest, Sha256};
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let cfg = self.allowed_path(&q.host, &q.remote_path, Direction::Download)?;
-        let parent = q
-            .local_path
+        let local = q.local_path.as_ref().ok_or("本机保存需要 local_path")?;
+        let code = q.code.as_deref().ok_or("本机保存需要用户提供的 TOTP 码")?;
+        let cfg = self.allowed_path(&q.host, &q.path, Direction::Download)?;
+        let parent = local
             .parent()
-            .filter(|_| q.local_path.is_absolute() && q.local_path.file_name().is_some())
+            .filter(|_| local.is_absolute() && local.file_name().is_some())
             .ok_or("需要本机绝对文件路径")?;
-        if q.local_path.symlink_metadata().is_ok() {
+        if local.symlink_metadata().is_ok() {
             return Err("本机目标已存在".into());
         }
         let _slot = self.slots.try_acquire().map_err(|_| "传输繁忙")?;
         self.auth
-            .consume_code(q.code.trim())
+            .consume_code(code.trim())
             .map_err(|_| "TOTP 无效、已使用或尝试过多")?;
-        let mut source = Source::open(&self.pool, &q.host, cfg, &q.remote_path)
+        let mut source = Source::open(&self.pool, &q.host, cfg, &q.path)
             .await
             .map_err(|_| "远端源不可用")?;
         let stage = parent.join(format!(".claude-download-{}.part", pending_id()?));
@@ -206,10 +206,10 @@ impl Transfers {
         }
         file.sync_all()
             .map_err(|e| format!("同步本机文件失败: {e}"))?;
-        std::fs::hard_link(&stage.0, &q.local_path)
-            .map_err(|e| format!("发布本机文件失败: {e}"))?;
+        std::fs::hard_link(&stage.0, local).map_err(|e| format!("发布本机文件失败: {e}"))?;
         Ok(
-            json!({"state":"done", "bytes":total, "sha256":data_encoding::HEXLOWER.encode(&hash.finalize()), "localPath":q.local_path}),
+            json!({"host":q.host,"state":"ok","bytes":total,"sha256":data_encoding::HEXLOWER.encode(&hash.finalize()),"localPath":local,
+                "hud":format!("{} 已保存 {} 字节到 {}", q.host, total, local.display())}),
         )
     }
 
@@ -784,6 +784,8 @@ mod tests {
             host: "good".into(),
             path: "/source".into(),
             direction: Direction::Download,
+            local_path: None,
+            code: None,
         };
         for _ in 0..32 {
             state
@@ -791,6 +793,8 @@ mod tests {
                     host: "offline".into(),
                     path: "/target".into(),
                     direction: Direction::Upload,
+                    local_path: None,
+                    code: None,
                 })
                 .unwrap();
         }

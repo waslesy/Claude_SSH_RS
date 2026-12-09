@@ -1,37 +1,19 @@
 use crate::{config::SshConfig, ssh};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
-use tokio::{io::AsyncReadExt, time::timeout};
+use std::{path::Path, time::Duration};
+use tokio::{io::AsyncReadExt, sync::Semaphore, time::timeout};
 
-struct Sample {
-    at: Instant,
-    system: Value,
-    usage: Value,
-}
-#[derive(Default)]
-pub struct Hud {
-    samples: Mutex<HashMap<String, Sample>>,
-    slots: tokio::sync::OnceCell<tokio::sync::Semaphore>,
-}
-impl Hud {
-    pub fn recent(&self, alias: &str) -> Option<(Value, Value)> {
-        let samples = self.samples.lock().unwrap();
-        let s = samples
-            .get(alias)
-            .filter(|s| s.at.elapsed() < Duration::from_secs(60))?;
-        Some((s.system.clone(), s.usage.clone()))
+pub struct Hud(Semaphore);
+
+impl Default for Hud {
+    fn default() -> Self {
+        Self(Semaphore::new(2))
     }
-    pub async fn sample(&self, alias: &str, socket: &Path, cfg: &SshConfig) -> Result<(), String> {
-        let slots = self
-            .slots
-            .get_or_init(|| async { tokio::sync::Semaphore::new(2) })
-            .await;
-        let _permit = slots.try_acquire().map_err(|_| "HUD 忙")?;
+}
+
+impl Hud {
+    pub async fn sample(&self, socket: &Path, cfg: &SshConfig) -> Result<(Value, Value), String> {
+        let _permit = self.0.try_acquire().map_err(|_| "HUD 忙")?;
         let cmd = format!(
             "/usr/bin/python3 -I -c {}",
             ssh::quote(include_str!("hud.py"))
@@ -57,14 +39,6 @@ impl Hud {
         if !value["system"].is_object() || !value["usage"].is_object() {
             return Err("HUD 数据不完整".into());
         }
-        self.samples.lock().unwrap().insert(
-            alias.into(),
-            Sample {
-                at: Instant::now(),
-                system: value["system"].take(),
-                usage: value["usage"].take(),
-            },
-        );
-        Ok(())
+        Ok((value["system"].take(), value["usage"].take()))
     }
 }

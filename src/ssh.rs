@@ -105,7 +105,7 @@ pub async fn read(
             limit,
             u8::from(public)
         );
-        exchange_until(pool, alias, c, remote, None, limit + 1, deadline, None).await?
+        exchange_until(pool, alias, c, remote, None, limit + 1, deadline, false).await?
     };
     let truncated = bytes.len() > limit;
     bytes.truncate(limit);
@@ -137,11 +137,13 @@ pub async fn exchange(
         input,
         limit,
         tokio::time::Instant::now() + IO_BUDGET,
-        None,
+        false,
     )
     .await
 }
 
+/// Two-phase commit: the remote path proves its preconditions and prints READY,
+/// then writes nothing until the gateway sends one GO byte.
 #[allow(clippy::too_many_arguments)]
 async fn exchange_until(
     pool: &crate::pool::Pool,
@@ -151,14 +153,14 @@ async fn exchange_until(
     input: Option<&[u8]>,
     limit: usize,
     deadline: tokio::time::Instant,
-    approval: Option<(&crate::auth::Auth, &str)>,
+    handshake: bool,
 ) -> Result<Vec<u8>, String> {
     let socket = pool.socket(alias, c, deadline).await?;
     if tokio::time::Instant::now() >= deadline {
         return Err("SSH 读取超时 (10s)".into());
     }
     let mut cmd = channel(socket, c, &remote);
-    if input.is_some() || approval.is_some() {
+    if input.is_some() || handshake {
         cmd.stdin(Stdio::piped());
     }
     let mut child = cmd.spawn().map_err(|e| format!("无法启动 OpenSSH: {e}"))?;
@@ -166,16 +168,16 @@ async fn exchange_until(
     let err = child.stderr.take().unwrap();
     let result = tokio::time::timeout_at(deadline, async {
         let mut stdin = child.stdin.take();
-        if let Some((auth, id)) = approval {
+        if handshake {
             let mut ready = [0; 6];
             match out.read_exact(&mut ready).await {
                 Ok(_) if ready == *b"READY\n" => {
                     let mut pipe = stdin.take().unwrap();
-                    auth.send_go(id, alias, &mut pipe)
+                    pipe.write_all(&[1])
                         .await
-                        .map_err(io::Error::other)?;
+                        .map_err(|_| io::Error::other("ssh_stream_closed"))?;
                 }
-                Ok(_) => return Err(io::Error::other("invalid edit readiness marker")),
+                Ok(_) => return Err(io::Error::other("invalid readiness marker")),
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => (),
                 Err(e) => return Err(e),
             }
@@ -283,50 +285,26 @@ pub(crate) fn ssh_command(c: &SshConfig, socket: &std::path::Path, master: bool)
     .kill_on_drop(true);
     cmd
 }
-#[allow(clippy::too_many_arguments)]
-pub async fn search(
-    pool: &crate::pool::Pool,
-    alias: &str,
-    c: &SshConfig,
-    path: &str,
-    mode: &str,
-    query: &str,
-    public: bool,
-) -> Result<serde_json::Value, String> {
-    if !path.starts_with('/')
-        || path.len() > 4096
-        || path.contains('\0')
-        || query.is_empty()
-        || query.len() > 512
-        || query.contains('\0')
-        || !matches!(mode, "name" | "content")
-    {
-        return Err("需要绝对目录、有效搜索模式和 1–512 字节查询".into());
-    }
-    let cmd = format!(
-        "/usr/bin/python3 -I -c {} {} {} {} {}",
-        quote(&format!("import os, stat\n{}\n{}", include_str!("public_path.py"), include_str!("search.py"))),
-        quote(path),
-        quote(mode),
-        quote(query),
-        u8::from(public)
-    );
-    let bytes = exchange(pool, alias, c, cmd, None, LIMIT + 1).await?;
-    serde_json::from_slice(&bytes).map_err(|_| "远端搜索响应不是有效 JSON".into())
+
+pub struct Edit<'a> {
+    pub path: &'a str,
+    pub sha256: &'a str,
+    pub old: &'a str,
+    pub new: &'a str,
 }
 
 pub async fn edit(
     pool: &crate::pool::Pool,
     alias: &str,
     c: &SshConfig,
-    req: &crate::mcp::EditRequest,
-    auth: &crate::auth::Auth,
-    window_id: &str,
+    req: &Edit<'_>,
 ) -> Result<serde_json::Value, String> {
-    let old = &req.old;
-    let new = &req.new;
-    let digest = &req.sha256;
-    let path = &req.path;
+    let Edit {
+        old,
+        new,
+        sha256: digest,
+        path,
+    } = *req;
     if old.is_empty()
         || old.len() + new.len() > 8192
         || digest.len() != 64
@@ -352,7 +330,7 @@ pub async fn edit(
         None,
         LIMIT + 1,
         tokio::time::Instant::now() + IO_BUDGET,
-        Some((auth, window_id)),
+        true,
     )
     .await?;
     serde_json::from_slice(&bytes).map_err(|_| "未确认编辑终态，请重新读取文件".into())

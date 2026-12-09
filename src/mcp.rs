@@ -1,5 +1,7 @@
-//! MCP 工具层：主机查询、受控执行、审批、读取、搜索、编辑与传输。
-
+//! MCP 工具层：对外只有 `hosts`、`run`、`transfer`、`totp` 四个工具。
+//!
+//! `run` 用 `action` 收编了读取、精确编辑与执行；`transfer` 用 `local_path`
+//! 收编了本机保存；`totp` 只剩 setup/verify。风险等级全部由服务端按内容判定。
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -7,15 +9,21 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, HostConfig};
 
 #[derive(Clone)]
 pub(crate) struct ReadBudget {
     pub deadline: tokio::time::Instant,
     pub cancelled: tokio_util::sync::CancellationToken,
 }
+
+/// Logical MCP session bound to this request. Empty means the transport could not
+/// name one, so authorization is refused instead of shared.
+#[derive(Clone, Default)]
+pub struct SessionKey(pub String);
 
 #[derive(Clone)]
 pub struct ClaudeSsh {
@@ -31,141 +39,300 @@ pub struct ClaudeSsh {
     transfers: Option<Arc<crate::transfer::Transfers>>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum TotpAction {
-    Verify,
-    Status,
-    Close,
+enum Action {
+    #[default]
+    Exec,
+    Read,
+    Edit,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct TotpRequest {
-    code: Option<String>,
-    action: TotpAction,
-    host: Option<String>,
-    summary: Option<String>,
-    #[schemars(skip)]
-    window_id: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ReadRequest {
-    host: Option<String>,
-    path: Option<String>,
-    output_id: Option<String>,
-    stream: Option<String>,
+struct RunCall {
+    host: String,
     #[serde(default)]
-    offset: u64,
+    #[schemars(description = "exec（默认）执行命令；read 读文件或续读输出；edit 精确替换。")]
+    action: Action,
+    #[serde(default)]
+    #[schemars(description = "仅黄色操作、且用户已明确确认后设为 true。")]
+    confirm_yellow: bool,
+    #[schemars(description = "exec：字面量参数向量，程序名放第一个元素。")]
+    argv: Option<Vec<String>>,
+    #[schemars(description = "exec：与 source 成对，脚本在只读沙箱里运行。")]
+    language: Option<crate::run::Language>,
+    source: Option<String>,
+    cwd: Option<String>,
+    #[schemars(description = "exec：毫秒，默认 30000，范围 3000–300000。")]
+    timeout_ms: Option<u64>,
+    #[schemars(description = "read：远端绝对路径。")]
+    path: Option<String>,
+    #[schemars(description = "read：起始字节偏移，默认 0。")]
+    offset: Option<u64>,
+    #[schemars(description = "read：最多返回的原始字节，默认 12288。")]
     limit: Option<usize>,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct ReadResponse {
-    text: String,
-    truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    next_offset: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "read：只给 output_id 时续读该次 run 留存的输出。")]
+    output_id: Option<String>,
+    #[schemars(description = "read：stdout 或 stderr，默认 stdout。")]
+    stream: Option<String>,
+    #[schemars(description = "edit：须唯一命中的原文。")]
+    old: Option<String>,
+    #[schemars(description = "edit：替换文本。")]
+    new: Option<String>,
+    #[schemars(description = "edit：读取时拿到的当前文件 sha256。")]
     sha256: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum SearchMode {
-    Name,
-    Content,
+enum TotpAction {
+    Setup,
+    Verify,
 }
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct SearchRequest {
-    host: String,
-    directory: String,
-    mode: SearchMode,
-    query: String,
+struct TotpRequest {
+    action: TotpAction,
+    host: Option<String>,
+    #[schemars(description = "verify：一句话说明要做的事和失败后的回退。")]
+    summary: Option<String>,
+    #[schemars(description = "verify：用户提供的 6 位动态码。")]
+    code: Option<String>,
+    #[schemars(description = "verify：完成首次配对时传 setup 返回的 challenge。")]
+    challenge: Option<String>,
 }
-#[derive(Deserialize, JsonSchema)]
+
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct EditRequest {
-    pub host: String,
-    pub path: String,
-    pub sha256: String,
-    #[schemars(skip)]
-    pub window_id: Option<String>,
-    pub old: String,
-    pub new: String,
-}
-#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct HostsRequest {
-    #[serde(default)]
-    #[schemars(description = "主机别名；省略时列出全部已配置别名")]
     pub host: Option<String>,
-    #[serde(default)]
-    #[schemars(description = "显式采样系统和资源；须指定 host 且已有连接，不额外建连")]
-    pub sample: bool,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct HostStatus {
-    pub alias: String,
-    pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<serde_json::Value>,
+fn public_tree(host: &HostConfig, path: &str) -> bool {
+    host.public_read_roots
+        .iter()
+        .any(|root| path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct HostsResponse {
-    pub hosts: Vec<HostStatus>,
-}
-
-/// 纯函数：不碰连接、不读时间，便于直接断言。
-fn resolve_hosts(aliases: &[String], request: &HostsRequest) -> Result<HostsResponse, String> {
-    if request.sample && request.host.is_none() {
-        return Err("采样须指定主机".into());
-    }
-
-    let hosts = match &request.host {
-        Some(alias) => {
-            if !aliases.iter().any(|known| known == alias) {
-                return Err(format!(
-                    "未知主机别名 {alias}；可用别名：{}",
-                    aliases.join("、")
-                ));
-            }
-            vec![HostStatus {
-                alias: alias.clone(),
-                state: "unknown".to_owned(),
-                system: None,
-                usage: None,
-            }]
-        }
-        None => aliases
-            .iter()
-            .map(|alias| HostStatus {
-                alias: alias.clone(),
-                state: "unknown".to_owned(),
-                system: None,
-                usage: None,
-            })
-            .collect(),
-    };
-
-    Ok(HostsResponse { hosts })
-}
-
-fn public_tree(host: &crate::config::HostConfig, path: &str) -> bool {
-    host.public_read_roots.iter().any(|root| path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
+/// Names that never read as ordinary: secrets first, convenience second.
+fn sensitive(path: &str) -> bool {
+    crate::classify::sensitive(path)
 }
 
 impl ClaudeSsh {
-    fn red_grant(&self, host: &str) -> Result<(&crate::auth::Auth, String), String> {
+    /// stdio is one connection for the process; HTTP must name a logical session.
+    fn session(&self, extensions: &rmcp::model::Extensions) -> String {
+        if self.stdio {
+            return "stdio".to_owned();
+        }
+        // The transport forwards request parts, so custom extensions live inside them.
+        extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<SessionKey>())
+            .map(|key| key.0.clone())
+            .unwrap_or_default()
+    }
+
+    fn host(&self, alias: &str) -> Result<&HostConfig, String> {
+        self.config
+            .hosts
+            .iter()
+            .find(|h| h.alias == alias)
+            .ok_or_else(|| format!("未知主机别名 {alias}；可用别名：{}", self.config.aliases().join("、")))
+    }
+
+    fn red_grant(&self, session: &str, host: &str) -> Result<(&crate::auth::Auth, String), String> {
+        if session.is_empty() {
+            return Err("client_identity_required".into());
+        }
         let auth = self.auth.as_deref().ok_or("red_window_required")?;
-        let id = auth.active_window_id(host).ok_or("red_window_required")?;
+        let id = auth
+            .active_window_id(session, host)
+            .ok_or("red_window_required")?;
         Ok((auth, id))
+    }
+
+    async fn exec(
+        &self,
+        q: RunCall,
+        session: String,
+        cancelled: tokio_util::sync::CancellationToken,
+    ) -> Result<Json<Value>, String> {
+        let host = self.host(&q.host)?;
+        let (Some(auth), Some(cfg), true) = (&self.auth, &host.ssh, host.run_enabled) else {
+            let reason = if self.auth.is_none() {
+                "totp_not_configured"
+            } else {
+                "run_disabled"
+            };
+            let mut value = crate::run::not_started(&q.host, reason);
+            value["hud"] = json!(format!("{} not_started · {reason}", q.host));
+            return Ok(Json(value));
+        };
+        let request = crate::run::RunRequest {
+            window_id: auth.active_window_id(&session, &q.host),
+            host: q.host.clone(),
+            confirm_yellow: q.confirm_yellow,
+            argv: q.argv,
+            language: q.language,
+            source: q.source,
+            cwd: q.cwd,
+            timeout_ms: q.timeout_ms,
+        };
+        let mut result = crate::run::execute(
+            auth,
+            &session,
+            &self.pool,
+            &self.run_slots,
+            &cancelled,
+            (cfg, host.green_scripts.as_ref()),
+            request,
+            &self.cache,
+        )
+        .await?;
+        let (red, yellow) = auth.remaining(&session, &q.host);
+        result["red"] = red.into();
+        result["yellow"] = yellow.into();
+        Ok(Json(result))
+    }
+
+    async fn read(
+        &self,
+        q: RunCall,
+        session: String,
+        extensions: rmcp::model::Extensions,
+        cancelled: tokio_util::sync::CancellationToken,
+    ) -> Result<Json<Value>, String> {
+        let host = q.host.clone();
+        let offset = q.offset.unwrap_or(0);
+        let limit = q.limit.unwrap_or(12288);
+        if let Some(id) = q.output_id.as_deref() {
+            let auth = self.auth.as_deref();
+            let session_for_gate = session.clone();
+            let mut page = self
+                .cache
+                .read(id, q.stream.as_deref(), offset, limit, |origin| {
+                    let Some(auth) = auth else {
+                        return Err("red_window_required".to_owned());
+                    };
+                    match auth.active_window_id(&session_for_gate, origin) {
+                        Some(id) if auth.is_active(&id, &session_for_gate, origin) => Ok(()),
+                        _ => Err("red_window_required".to_owned()),
+                    }
+                })?;
+            let more = page.get("next_offset").is_some();
+            let partial = page["partial"] == true;
+            page["host"] = json!(host);
+            page["hud"] = json!(format!(
+                "{host} 输出续读 {offset}/{} 字节{}{}",
+                page["retained_bytes"],
+                if more { " · 还有更多" } else { "" },
+                if partial { " · 留存不完整" } else { "" }
+            ));
+            return Ok(Json(page));
+        }
+        let path = q.path.clone().ok_or("action=read 需要 path 或 output_id")?;
+        let entry = self.host(&host)?;
+        let cfg = entry.ssh.as_ref().ok_or("此主机未配置 SSH")?;
+        let target = if path == "/etc/os-release" {
+            "/usr/lib/os-release".to_owned()
+        } else {
+            path
+        };
+        // Operator-approved public trees and the release file need no window at all.
+        let public = public_tree(entry, &target) || target == "/usr/lib/os-release";
+        let gated = !public && sensitive(&target);
+        if gated && self.red_grant(&session, &host).is_err() {
+            return Err("red_window_required".into());
+        }
+        let fallback = ReadBudget {
+            deadline: tokio::time::Instant::now() + crate::ssh::IO_BUDGET,
+            cancelled,
+        };
+        let budget = extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<ReadBudget>())
+            .unwrap_or(&fallback);
+        let (text, truncated) = tokio::select! {
+            biased;
+            _ = budget.cancelled.cancelled() => return Err("SSH 读取已取消".into()),
+            _ = tokio::time::sleep_until(budget.deadline) => return Err("SSH 读取超时 (10s)".into()),
+            result = async {
+                let _permit = self.read_slots.acquire().await.map_err(|_| "读取队列已关闭")?;
+                if tokio::time::Instant::now() >= budget.deadline {
+                    return Err("SSH 读取超时 (10s)".into());
+                }
+                if gated && self.red_grant(&session, &host).is_err() {
+                    return Err("red_window_required".into());
+                }
+                crate::ssh::read(&self.pool, &host, cfg, &target, offset, limit, budget.deadline, public).await
+            } => result?,
+        };
+        if gated && self.red_grant(&session, &host).is_err() {
+            return Err("red_window_required".into());
+        }
+        if truncated && text.is_empty() {
+            return Err("limit 太小，无法容纳一个 UTF-8 字符".into());
+        }
+        use sha2::{Digest, Sha256};
+        let sha256 = (offset == 0 && !truncated)
+            .then(|| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())));
+        let mut body = json!({
+            "host": host,
+            "state": "ok",
+            "path": target,
+            "text": text,
+            "truncated": truncated,
+            "hud": format!("{host} 读取 {target} · {} 字符{}", text.chars().count(), if truncated { " · 未读完" } else { "" }),
+        });
+        if truncated {
+            body["next_offset"] = json!(offset + text.len() as u64);
+        }
+        if let Some(sha256) = sha256 {
+            body["sha256"] = json!(sha256);
+        }
+        Ok(Json(body))
+    }
+
+    async fn edit(&self, q: RunCall, session: String) -> Result<Json<Value>, String> {
+        let entry = self.host(&q.host)?;
+        let path = q.path.as_deref().ok_or("action=edit 需要 path")?;
+        if !entry.editable_files.iter().any(|allowed| allowed == path) {
+            return Err("此路径未配置为可编辑；未执行".into());
+        }
+        let cfg = entry.ssh.as_ref().ok_or("未配置 SSH")?;
+        // A write into a protected root is never a plain edit, even when allowlisted.
+        if crate::classify::protected(path) {
+            self.red_grant(&session, &q.host)?;
+        }
+        let old = q.old.as_deref().ok_or("action=edit 需要 old")?;
+        let new = q.new.as_deref().ok_or("action=edit 需要 new")?;
+        let sha256 = q.sha256.as_deref().ok_or("action=edit 需要读取时拿到的 sha256")?;
+        let _permit = self.read_slots.try_acquire().map_err(|_| "繁忙，未执行")?;
+        let mut result = crate::ssh::edit(
+            &self.pool,
+            &q.host,
+            cfg,
+            &crate::ssh::Edit {
+                path,
+                sha256,
+                old,
+                new,
+            },
+        )
+        .await?;
+        result["host"] = json!(q.host);
+        result["state"] = json!("ok");
+        result["hud"] = json!(format!(
+            "{} 编辑 {} 第 {} 行 · {}",
+            q.host,
+            path,
+            result["line"].as_u64().unwrap_or_default(),
+            if result["changed"] == true { "已写入" } else { "无变化" }
+        ));
+        Ok(Json(result))
     }
 }
 
@@ -183,15 +350,8 @@ impl ClaudeSsh {
         transfers: Option<Arc<crate::transfer::Transfers>>,
         stdio: bool,
     ) -> Self {
-        let mut tool_router = Self::tool_router();
-        if stdio {
-            tool_router.remove_route("transfer");
-            tool_router.remove_route("totp");
-        } else {
-            tool_router.remove_route("download");
-        }
         Self {
-            tool_router,
+            tool_router: Self::tool_router(),
             stdio,
             config,
             read_slots,
@@ -205,283 +365,210 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机执行命令。传 argv，或传 language + source：shell 用 /bin/sh，python 用 Python 3，js 用 Node.js。Bash 专属语法用 red 的 argv 调 /bin/bash -c。green 支持固定只读命令和已配置的只读沙箱（日志在 /logs）。yellow 同样受限，用户确认后传 confirm_yellow=true 开 60 秒窗，已有同主机红窗可直接用且不续期。其他宿主机命令需红窗。结果 unknown 时先核实远端状态。"
+        description = "在目标主机上工作，风险等级由服务端按内容判定。action=exec 执行字面量 argv（程序名在第一个元素），或配合 language+source 在只读沙箱里跑脚本；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。普通读取与精确编辑直接执行；敏感路径、破坏性命令和未知命令会要求红窗或一次确认。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,
-        Parameters(mut q): Parameters<crate::run::RunRequest>,
+        Parameters(q): Parameters<RunCall>,
+        extensions: rmcp::model::Extensions,
         cancelled: tokio_util::sync::CancellationToken,
-    ) -> Result<Json<serde_json::Value>, String> {
-        let host = self
-            .config
-            .hosts
-            .iter()
-            .find(|h| h.alias == q.host)
-            .ok_or("未知主机别名")?;
-        let (Some(auth), Some(cfg), true) = (&self.auth, &host.ssh, host.run_enabled) else {
-            return Ok(Json(crate::run::not_started(&q.host, "run_disabled")));
-        };
-        if q.window_id.is_none() {
-            q.window_id = auth.active_window_id(&q.host);
+    ) -> Result<Json<Value>, String> {
+        let session = self.session(&extensions);
+        match q.action {
+            Action::Exec => self.exec(q, session, cancelled).await,
+            Action::Read => self.read(q, session, extensions, cancelled).await,
+            Action::Edit => self.edit(q, session).await,
         }
-        let window_id = q.window_id.clone();
-        let mut result = crate::run::execute(
-            auth,
-            &self.pool,
-            &self.run_slots,
-            &cancelled,
-            (cfg, host.green_scripts.as_ref()),
-            q,
-            &self.cache,
-        )
-        .await?;
-        if result["risk"] == "yellow" {
-            result["yellow_window"] = auth.yellow_status(result["host"].as_str().unwrap_or_default());
-        }
-        if let Some(id) = window_id {
-            result["red_window"] = auth.status(&id);
-        }
-        Ok(Json(result))
     }
 
     #[tool(
-        description = "仅本地 STDIO。用 host、remotePath、localPath 和用户提供的 TOTP code，将白名单远端文件存到 MCP 进程所在机器；目标文件须尚不存在。云端部署给用户设备下载时用 transfer。"
+        description = "把远端白名单文件交给用户，或在本机 stdio 模式下直接保存。给 host、path、direction 时返回链接与临时密码，用户在自己的设备上输入密码和当前 TOTP 兑换；额外给 local_path 与 code（仅 stdio）则直接写到 MCP 进程所在机器，目标文件须尚不存在。"
     )]
-    async fn download(
+    async fn transfer(
         &self,
-        Parameters(q): Parameters<crate::transfer::LocalDownload>,
+        Parameters(q): Parameters<crate::transfer::Request>,
         cancelled: tokio_util::sync::CancellationToken,
-    ) -> Result<Json<serde_json::Value>, String> {
-        if !self.stdio {
-            return Err("仅 stdio 支持本机下载".into());
-        }
+    ) -> Result<Json<Value>, String> {
         let transfers = self.transfers.as_ref().ok_or("未配置传输授权")?;
+        if q.local_path.is_none() {
+            return transfers.issue(q).map(Json);
+        }
+        if !self.stdio {
+            return Err("本机保存仅在本机 stdio 模式可用；远端部署请只给 host/path/direction 取链接".into());
+        }
         tokio::select! { biased;
-            _ = cancelled.cancelled() => Err("下载已取消".into()),
+            _ = cancelled.cancelled() => Err("传输已取消".into()),
             result = transfers.save_local(q) => result.map(Json),
         }
     }
 
     #[tool(
-        description = "HTTP 文件传输。传 host、远端白名单 path 和 direction。upload 让用户选设备上的文件上传；download 让用户把远端文件下载到设备。把返回的链接和临时密码交给用户，用户在网页输入密码和当前 TOTP 兑换。签发链接后传输尚待用户完成。"
-    )]
-    async fn transfer(
-        &self,
-        Parameters(q): Parameters<crate::transfer::Request>,
-    ) -> Result<Json<serde_json::Value>, String> {
-        self.transfers
-            .as_ref()
-            .ok_or("未配置传输授权")?
-            .issue(q)
-            .map(Json)
-    }
-
-    #[tool(
-        description = "红操作前先按 host 查 status。active 且 remaining_seconds 足够启动就直接执行；无窗、过期或来不及启动时，说明动作与回退，再用 verify 传 host、summary、用户提供的 6 位 code。红操作实际启动时续期 300 秒，自开窗起最多 1800 秒。status 同时返回黄窗状态；close 按 host 关闭红黄窗。"
+        description = "配对与红窗。action=setup 在本地生成一次性配对（只在电脑上的回环页面显示，10 分钟过期），返回 challenge 和本地链接，不返回种子。action=verify 带 challenge 时校验 6 位码并把种子原子写入 totp_secret_file、当场生效；不带 challenge 时用 host、summary、code 开该会话在该主机的红窗。窗口实际启动时续期 300 秒，自开窗起最多 1800 秒。"
     )]
     async fn totp(
         &self,
         Parameters(q): Parameters<TotpRequest>,
-    ) -> Result<Json<serde_json::Value>, String> {
-        let auth = self.auth.as_ref().ok_or("未配置红窗")?;
-        match (q.action, q.host, q.summary, q.window_id, q.code.as_deref()) {
-            (TotpAction::Verify, Some(host), Some(summary), None, Some(code)) => {
-                if !self
-                    .config
-                    .hosts
-                    .iter()
-                    .any(|h| h.alias == host && h.ssh.is_some())
-                {
-                    return Err("该别名不存在或未配置 SSH".into());
-                }
-                auth.open_window(host, summary, code).map(Json).map_err(str::to_owned)
-            }
-            (TotpAction::Status, Some(host), None, None, None) => {
-                let id = auth.active_window_id(&host);
-                let mut status = auth.status(id.as_deref().unwrap_or_default());
-                status["yellow_window"] = auth.yellow_status(&host);
-                Ok(Json(status))
-            }
-            (TotpAction::Status, None, None, Some(id), None) => Ok(Json(auth.status(&id))),
-            (TotpAction::Close, Some(host), None, None, None) => {
-                auth.close_host(&host);
-                Ok(Json(auth.status("")))
-            }
-            (TotpAction::Close, None, None, Some(id), None) => {
-                auth.close(&id);
-                Ok(Json(auth.status(&id)))
-            }
-            _ => Err("verify 需要 host、summary 和 code；status/close 只需要 host".into()),
-        }
-    }
-
-    #[tool(
-        description = "按 host 编辑 editable_files 中允许的文件。sha256 为当前文件摘要，old 须唯一。先查该主机 totp status，窗口够启动就直接编辑，网关自动用窗。"
-    )]
-    async fn edit_file(
-        &self,
-        Parameters(q): Parameters<EditRequest>,
-    ) -> Result<Json<serde_json::Value>, String> {
-        let host = self
-            .config
-            .hosts
-            .iter()
-            .find(|h| h.alias == q.host)
-            .ok_or("未知主机别名")?;
-        if !host.editable_files.contains(&q.path) {
-            return Err("此路径未配置为可编辑；未执行".into());
-        }
-        let cfg = host.ssh.as_ref().ok_or("未配置 SSH")?;
-        let _permit = self.read_slots.try_acquire().map_err(|_| "繁忙，未执行")?;
-        let auth = self.auth.as_ref().ok_or("red_window_required")?;
-        let window_id = q.window_id.clone().or_else(|| auth.active_window_id(&q.host));
-        let id = window_id.as_deref().unwrap_or_default();
-        if !auth.is_active(id, &q.host) {
-            return Err("red_window_required".into());
-        }
-        let mut result = crate::ssh::edit(&self.pool, &q.host, cfg, &q, auth, id).await?;
-        result["red_window"] = auth.status(id);
-        Ok(Json(result))
-    }
-    #[tool(
-        description = "公开目录可直接搜，其余须有同主机红窗。在指定目录按文件名通配符或正文固定字符串搜索；partial=true 表示有跳过或达到预算。"
-    )]
-    async fn search(
-        &self,
-        Parameters(q): Parameters<SearchRequest>,
-    ) -> Result<Json<serde_json::Value>, String> {
-        let host = self.config.hosts.iter().find(|h| h.alias == q.host).ok_or("未知主机别名")?;
-        let cfg = host.ssh.as_ref().ok_or("此主机未配置 SSH")?;
-        let _permit = self
-            .read_slots
-            .try_acquire()
-            .map_err(|_| "SSH 读取繁忙，未发出请求")?;
-        let red = if public_tree(host, &q.directory) { self.red_grant(&q.host).ok() } else { Some(self.red_grant(&q.host)?) };
-        let result = crate::ssh::search(
-            &self.pool,
-            &q.host,
-            cfg,
-            &q.directory,
-            match q.mode {
-                SearchMode::Name => "name",
-                SearchMode::Content => "content",
-            },
-            &q.query,
-            red.is_none(),
-        )
-        .await?;
-        if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, &q.host)) {
-            return Err("red_window_required".into());
-        }
-        Ok(Json(result))
-    }
-    #[tool(
-        description = "读取远端 UTF-8 文件（host/path）或续读 run 留存输出（output_id，可选 stream=stdout/stderr）；最多 12 KiB 原始字节。系统版本与配置的公开目录可直接读，其他文件和红色命令的留存输出须有同主机红窗。"
-    )]
-    async fn read(
-        &self,
-        Parameters(q): Parameters<ReadRequest>,
         extensions: rmcp::model::Extensions,
-        cancelled: tokio_util::sync::CancellationToken,
-    ) -> Result<Json<serde_json::Value>, String> {
-        let limit = q.limit.unwrap_or(12288);
-        let (host, path) = match (&q.host, &q.path, &q.output_id, &q.stream) {
-            (None, None, Some(id), stream) => {
-                return self
-                    .cache
-                    .read(id, stream.as_deref(), q.offset, limit, |host| {
-                        let (auth, id) = self.red_grant(host)?;
-                        if auth.is_active(&id, host) { Ok(()) } else { Err("red_window_required".into()) }
-                    })
-                    .map(Json);
+    ) -> Result<Json<Value>, String> {
+        let session = self.session(&extensions);
+        let auth = self.auth.as_deref().ok_or("尚未配置红窗；先在配置里加入 [auth]")?;
+        if session.is_empty() {
+            return Err(
+                "client_identity_required：该传输没有可用的逻辑会话。HTTP 客户端需配置 \
+                 X-Claude-SSH-Client-Instance（64 位十六进制随机串），服务端不会退回到共享窗口"
+                    .into(),
+            );
+        }
+        if matches!(q.action, TotpAction::Setup) {
+            if auth.installed() {
+                return Ok(Json(json!({
+                    "state": "configured",
+                    "hud": "TOTP 已配置；不会重新配对。如需更换，先删除种子文件并重启网关",
+                })));
             }
-            (Some(host), Some(path), None, None) => (host, path),
-            _ => return Err("host/path 与 output_id 二选一".into()),
-        };
-        let h = self
+            let (challenge, _) = auth.begin_pairing(&session).map_err(str::to_owned)?;
+            let url = format!("{}/pair/{challenge}", auth.origin());
+            return Ok(Json(json!({
+                "state": "pairing",
+                "challenge": challenge,
+                "url": url,
+                "expires_seconds": 600,
+                "hud": format!("配对只在本地生成：请在电脑上打开 {url} 并用验证器录入，10 分钟内有效"),
+            })));
+        }
+        let code = q.code.ok_or("verify 需要用户提供的 6 位动态码")?;
+        if let Some(challenge) = q.challenge {
+            auth.finish_pairing(&session, &challenge, &code)
+                .map_err(str::to_owned)?;
+            return Ok(Json(json!({
+                "state": "paired",
+                "hud": "TOTP 已绑定并写入种子文件；无需重启，立即可用",
+            })));
+        }
+        let host = q.host.ok_or("verify 需要 host")?;
+        let summary = q.summary.ok_or("verify 需要 summary：一句话说明动作与回退")?;
+        if !self
             .config
             .hosts
             .iter()
-            .find(|h| h.alias == *host)
-            .ok_or("未知主机别名")?;
-        let cfg = h.ssh.as_ref().ok_or("此主机未配置 SSH")?;
-        let green_path = matches!(path.as_str(), "/etc/os-release" | "/usr/lib/os-release");
-        let path = if green_path { "/usr/lib/os-release" } else { path.as_str() };
-        let red = if green_path || public_tree(h, path) { self.red_grant(host).ok() } else { Some(self.red_grant(host)?) };
-        let fallback = ReadBudget {
-            deadline: tokio::time::Instant::now() + crate::ssh::IO_BUDGET,
-            cancelled,
-        };
-        let budget = extensions
-            .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<ReadBudget>())
-            .unwrap_or(&fallback);
-        let (text, truncated) = tokio::select! {
-            biased;
-            _ = budget.cancelled.cancelled() => return Err("SSH 读取已取消".into()),
-            _ = tokio::time::sleep_until(budget.deadline) => return Err("SSH 读取超时 (10s)".into()),
-            result = async {
-                let _permit = self.read_slots.acquire().await.map_err(|_| "读取队列已关闭")?;
-                if tokio::time::Instant::now() >= budget.deadline { return Err("SSH 读取超时 (10s)".into()); }
-                if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, host)) {
-                    return Err("red_window_required".into());
-                }
-                crate::ssh::read(&self.pool, host, cfg, path, q.offset, limit, budget.deadline, red.is_none()).await
-            } => result?,
-        };
-        if red.as_ref().is_some_and(|(auth, id)| !auth.is_active(id, host)) {
-            return Err("red_window_required".into());
+            .any(|h| h.alias == host && h.ssh.is_some())
+        {
+            return Err("该别名不存在或未配置 SSH".into());
         }
-        if truncated && text.is_empty() {
-            return Err("limit 太小，无法容纳一个 UTF-8 字符".into());
-        }
-        let next_offset = truncated.then_some(q.offset + text.len() as u64);
-        use sha2::{Digest, Sha256};
-        let sha256 = (q.offset == 0 && !truncated)
-            .then(|| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())));
-        Ok(Json(
-            serde_json::to_value(ReadResponse {
-                sha256,
-                text,
-                truncated,
-                next_offset,
-            })
-            .expect("serializable read response"),
-        ))
+        let mut value = auth
+            .open_window(
+                crate::auth::Scope::new(session.clone(), host.clone()),
+                summary,
+                &code,
+            )
+            .map_err(str::to_owned)?;
+        let (red, yellow) = auth.remaining(&session, &host);
+        value["host"] = json!(host);
+        value["red"] = red.into();
+        value["yellow"] = yellow.into();
+        value["hud"] = json!(format!("{host} 红窗已开 · {red}s"));
+        Ok(Json(value))
     }
 
     #[tool(
-        name = "hosts",
-        description = "列出已配置的主机别名与已知连接状态。默认不登录任何目标机，不建立 SSH 连接。"
+        description = "列出主机，以及本地是否已连接、红窗和黄窗剩余秒数。指定 host 时建立或复用 SSH 连接并实时采样系统与资源用量；不指定则不建任何连接。"
     )]
     async fn hosts(
         &self,
         Parameters(request): Parameters<HostsRequest>,
-    ) -> Result<Json<HostsResponse>, String> {
-        let mut result = resolve_hosts(&self.config.aliases(), &request)?;
-        for status in &mut result.hosts {
-            let existing = self.pool.existing(&status.alias).await;
-            if existing.is_some() {
-                status.state = "connected".into();
+        extensions: rmcp::model::Extensions,
+    ) -> Result<Json<Value>, String> {
+        let session = self.session(&extensions);
+        let mut hosts = Vec::new();
+        for host in &self.config.hosts {
+            if request.host.as_ref().is_some_and(|id| id != &host.alias) {
+                continue;
             }
-            if request.sample {
-                let socket = existing.ok_or("没有可复用连接；HUD 不主动建立 SSH")?;
-                let cfg = self
-                    .config
-                    .hosts
-                    .iter()
-                    .find(|h| h.alias == status.alias)
-                    .and_then(|h| h.ssh.as_ref())
-                    .ok_or("未配置 SSH")?;
-                self.hud.sample(&status.alias, socket, cfg).await?;
+            let mut entry = json!({"host": host.alias});
+            if request.host.is_some() {
+                let cfg = host.ssh.as_ref().ok_or("未配置 SSH")?;
+                let deadline = tokio::time::Instant::now() + crate::ssh::IO_BUDGET;
+                let socket = self.pool.socket(&host.alias, cfg, deadline).await?;
+                let (system, usage) = self.hud.sample(socket, cfg).await?;
+                entry["system"] = system;
+                entry["usage"] = usage;
+                entry["connected"] = true.into();
+            } else {
+                entry["connected"] = self.pool.existing(&host.alias).await.is_some().into();
             }
-            if let Some((system, usage)) = self.hud.recent(&status.alias) {
-                status.system = Some(system);
-                status.usage = Some(usage);
-            }
+            let (red, yellow) = self
+                .auth
+                .as_ref()
+                .map_or((0, 0), |a| a.remaining(&session, &host.alias));
+            entry["red"] = red.into();
+            entry["yellow"] = yellow.into();
+            hosts.push(entry);
         }
-        Ok(Json(result))
+        if hosts.is_empty()
+            && let Some(id) = request.host
+        {
+            return Err(format!(
+                "未知主机别名 {id}；可用别名：{}",
+                self.config.aliases().join("、")
+            ));
+        }
+        let connected = hosts.iter().filter(|h| h["connected"] == true).count();
+        Ok(Json(json!({
+            "totp": self.auth.as_ref().is_some_and(|auth| auth.installed()),
+            "hosts": hosts,
+            "hud": format!("{} 台主机 · {connected} 已连接", hosts.len()),
+        })))
     }
+}
+
+/// Render an otpauth URI as an inline SVG QR code.
+fn qr_svg(data: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(240, 240)
+            .quiet_zone(true)
+            .dark_color(qrcode::render::svg::Color("#111111"))
+            .light_color(qrcode::render::svg::Color("#ffffff"))
+            .build(),
+    )
+}
+
+/// Enrollment page for a pending pairing challenge. Served from loopback only and
+/// never cached; the seed appears only inside the QR code, never as text.
+pub(crate) fn pairing_page(principal: &str, secret: &str, ttl: u64) -> String {
+    let uri = format!(
+        "otpauth://totp/Claude-SSH:{principal}?secret={secret}&issuer=Claude-SSH&algorithm=SHA1&digits=6&period=30"
+    );
+    let qr = qr_svg(&uri).unwrap_or_default();
+    format!(
+        concat!(
+            "<!doctype html><meta charset=\"utf-8\">",
+            "<meta name=\"referrer\" content=\"no-referrer\">",
+            "<title>Claude-SSH 配对</title>",
+            "<style>body{{font:16px/1.6 system-ui,sans-serif;margin:3rem auto;max-width:34rem;",
+            "padding:0 1rem;text-align:center}}svg{{max-width:100%;height:auto}}",
+            "p.note{{color:#555;text-align:left}}</style>",
+            "<h1>绑定验证器</h1>",
+            "<p>用验证器扫描下方二维码。账户 <code>{principal}</code>，签发方 Claude-SSH。</p>",
+            "<div>{qr}</div>",
+            "<p class=\"note\">验证器类型：基于时间（TOTP）· SHA1 · 6 位 · 30 秒。",
+            "本页不会被缓存，也不会写入日志；{ttl} 秒后过期，过期后重新运行 setup 即可。</p>",
+            "<p class=\"note\">扫码后请在对话里回到 verify，输入验证器上显示的六位码完成绑定；",
+            "在通过之前，网关不会保存任何种子。</p>"
+        ),
+        principal = html_escape(principal),
+        qr = qr,
+        ttl = ttl,
+    )
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -489,7 +576,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH：绿操作直接执行；黄色仅限受约束操作，先查同主机窗口，无窗时说明影响并征得用户确认，再传 confirm_yellow=true。红操作先按 host 查 totp status，窗口不足时请用户给码并 verify。")
+            .with_instructions("Claude-SSH 提供 hosts / run / transfer / totp。风险等级由服务端判定：绿色直接执行；黄色先说明影响、征得用户确认再传 confirm_yellow=true；红色先请用户给码并 totp verify。读取与精确编辑通常无需窗口，敏感路径和破坏性命令需要。")
     }
 }
 
@@ -497,51 +584,73 @@ impl ServerHandler for ClaudeSsh {
 mod tests {
     use super::*;
 
-    fn aliases() -> Vec<String> {
-        vec![
-            "alpha".to_owned(),
-            "beta".to_owned(),
-            "gamma".to_owned(),
-        ]
+    async fn hosts(args: Value) -> Result<Value, String> {
+        let config = Arc::new(Config::default());
+        let server = ClaudeSsh::new(
+            config.clone(),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            Arc::new(crate::pool::Pool::new(&config).unwrap()),
+            None,
+            Arc::new(crate::run::Admission::new(false)),
+            Arc::default(),
+            Arc::default(),
+            None,
+            true,
+        );
+        let request = serde_json::from_value(args).map_err(|e| e.to_string())?;
+        server
+            .hosts(Parameters(request), rmcp::model::Extensions::default())
+            .await
+            .map(|r| r.0)
     }
 
-    #[test]
-    fn lists_every_configured_alias() {
-        let response = resolve_hosts(&aliases(), &HostsRequest::default()).expect("no error");
-        let names: Vec<_> = response.hosts.iter().map(|h| h.alias.as_str()).collect();
+    #[tokio::test]
+    async fn lists_every_configured_alias_without_connecting() {
+        let result = hosts(json!({})).await.unwrap();
+        let entries = result["hosts"].as_array().unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e["host"].as_str().unwrap()).collect();
         assert_eq!(names, ["alpha", "beta", "gamma"]);
-        assert!(response.hosts.iter().all(|h| h.state == "unknown"));
+        assert!(entries
+            .iter()
+            .all(|e| e["connected"] == false && e["red"] == 0 && e["yellow"] == 0));
+        assert_eq!(result["hud"], "3 台主机 · 0 已连接");
+    }
+
+    #[tokio::test]
+    async fn known_alias_requires_ssh_for_live_sampling() {
+        assert_eq!(hosts(json!({"host":"beta"})).await.unwrap_err(), "未配置 SSH");
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_alias_instead_of_substituting() {
+        let error = hosts(json!({"host":"beta"})).await.unwrap_err();
+        assert!(error.contains("beta") && error.contains("beta"));
+    }
+
+    #[tokio::test]
+    async fn refuses_removed_sample_parameter() {
+        assert!(hosts(json!({"sample":true})).await.unwrap_err().contains("sample"));
     }
 
     #[test]
-    fn filters_to_requested_alias() {
-        let request = HostsRequest {
-            host: Some("beta".to_owned()),
-            sample: false,
-        };
-        let response = resolve_hosts(&aliases(), &request).expect("no error");
-        assert_eq!(response.hosts.len(), 1);
-        assert_eq!(response.hosts[0].alias, "beta");
-    }
-
-    #[test]
-    fn rejects_unknown_alias_instead_of_substituting() {
-        let request = HostsRequest {
-            host: Some("rainyum".to_owned()),
-            sample: false,
-        };
-        let error = resolve_hosts(&aliases(), &request).expect_err("unknown alias must fail");
-        assert!(error.contains("rainyum"), "{error}");
-        assert!(error.contains("alpha"), "{error}");
-    }
-
-    #[test]
-    fn refuses_sample_without_ssh() {
-        let request = HostsRequest {
-            host: None,
-            sample: true,
-        };
-        let error = resolve_hosts(&aliases(), &request).expect_err("sample must fail");
-        assert!(error.contains("须指定主机"), "{error}");
+    fn only_sensitive_paths_need_a_window() {
+        for path in [
+            "/srv/app/.env",
+            "/home/deploy/.ssh/id_rsa",
+            "/etc/shadow",
+            "/srv/certs/server.pem",
+            "/opt/app/credentials.json",
+        ] {
+            assert!(sensitive(path), "{path}");
+        }
+        for path in [
+            "/etc/os-release",
+            "/usr/lib/os-release",
+            "/var/log/nginx/error.log",
+            "/srv/app/README.md",
+            "/srv/app/src/main.rs",
+        ] {
+            assert!(!sensitive(path), "{path}");
+        }
     }
 }

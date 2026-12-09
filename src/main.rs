@@ -1,6 +1,7 @@
 //! Claude-SSH：回环 HTTP 网关或本机 stdio 服务。
 
 mod auth;
+mod classify;
 mod config;
 mod hud;
 mod mcp;
@@ -46,8 +47,9 @@ async fn main() -> anyhow::Result<()> {
     let auth = config
         .auth
         .as_ref()
-        .map(auth::Auth::new)
+        .map(auth::Auth::load)
         .transpose()?
+        .flatten()
         .map(Arc::new);
     let cancellation = CancellationToken::new();
 
@@ -56,10 +58,13 @@ async fn main() -> anyhow::Result<()> {
     // json_response_ignored_in_legacy_session_mode 测试），所以这里关会话、
     // 保留旧协议版本协商，而不是打开 legacy_session_mode。
     let server_config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
+        .with_legacy_session_mode(config.stateful_sessions)
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_cancellation_token(cancellation.child_token());
+    if config.stateful_sessions {
+        tracing::info!("stateful sessions enabled: clients receive Mcp-Session-Id and SSE framing");
+    }
 
     let pool = Arc::new(pool::Pool::new(&config)?);
     let transfers = auth.as_ref().map(|auth| {
@@ -107,9 +112,23 @@ async fn main() -> anyhow::Result<()> {
                         deadline: tokio::time::Instant::now() + ssh::IO_BUDGET,
                         cancelled,
                     });
+                    // Authorization is per logical session, never per account.
+                    let session = session_of(&req);
+                    // Evidence for the client-compatibility question: what the client
+                    // negotiated and whether the server could name a session.
+                    if tracing::enabled!(tracing::Level::INFO) {
+                        tracing::info!(
+                            method = req.headers().get("mcp-method").and_then(|v| v.to_str().ok()).unwrap_or("-"),
+                            protocol = req.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok()).unwrap_or("-"),
+                            session = if session.is_empty() { "none" } else { session.as_str() },
+                            "mcp request"
+                        );
+                    }
+                    req.extensions_mut().insert(mcp::SessionKey(session));
                     next.run(req).await
                 },
             ));
+    let auth_for_pairing = auth.clone();
     if let Some(auth) = auth {
         let identity = auth;
         router = router
@@ -134,6 +153,43 @@ async fn main() -> anyhow::Result<()> {
         transfers.start_cleanup(cancellation.child_token());
         router = router.merge(transfer::routes(transfers));
     }
+    if let Some(auth) = auth_for_pairing {
+        use axum::response::IntoResponse;
+        router = router.route(
+            "/pair/{challenge}",
+            axum::routing::get(
+                move |axum::extract::Path(challenge): axum::extract::Path<String>| {
+                    let auth = auth.clone();
+                    async move {
+                        match auth.pairing_secret(&challenge) {
+                            Some((secret, ttl)) => (
+                                axum::http::StatusCode::OK,
+                                [
+                                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                                    (
+                                        axum::http::header::CONTENT_SECURITY_POLICY,
+                                        "default-src 'none'; style-src 'unsafe-inline'",
+                                    ),
+                                    (axum::http::header::REFERRER_POLICY, "no-referrer"),
+                                    (
+                                        axum::http::header::CONTENT_TYPE,
+                                        "text/html; charset=utf-8",
+                                    ),
+                                ],
+                                mcp::pairing_page(&auth.principal, &secret, ttl),
+                            )
+                                .into_response(),
+                            None => (
+                                axum::http::StatusCode::NOT_FOUND,
+                                "配对已过期；重新运行 totp setup",
+                            )
+                                .into_response(),
+                        }
+                    }
+                },
+            ),
+        );
+    }
     let listener = tokio::net::TcpListener::bind(config.listen_addr()?).await?;
 
     tracing::info!(
@@ -148,6 +204,37 @@ async fn main() -> anyhow::Result<()> {
 
     pool.shutdown().await;
     Ok(())
+}
+
+/// Name the logical session behind one HTTP request.
+///
+/// A server-confirmed `Mcp-Session-Id` is authoritative when the deployment is
+/// stateful. Stateless deployments (including `2026-07-28`) carry no such id, so
+/// the only per-instance identity left is a client-provisioned 256-bit secret.
+/// A shared bearer token or a client name never identifies an instance, so an
+/// unusable request gets an empty session and authorization is refused.
+fn session_of(req: &axum::extract::Request) -> String {
+    let header = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    if let Some(id) = header("mcp-session-id")
+        && !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return format!("mcp:{id}");
+    }
+    if let Some(instance) = header(auth::CLIENT_INSTANCE_HEADER)
+        && instance.len() == 64
+        && instance.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("client:{instance}");
+    }
+    String::new()
 }
 
 async fn shutdown_signal(cancellation: CancellationToken) {
