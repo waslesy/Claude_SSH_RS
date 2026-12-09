@@ -555,8 +555,9 @@ async fn download(
     let total = source.total;
     let etag = format!("\"{}\"", source.version);
     let range = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
-    let valid_match =
-        headers.get(header::IF_RANGE).and_then(|h| h.to_str().ok()) == Some(etag.as_str());
+    let valid_match = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|value| value.to_str().ok() == Some(etag.as_str()));
     let mut start = 0;
     let mut end = total;
     let mut status = S::OK;
