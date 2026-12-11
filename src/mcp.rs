@@ -55,9 +55,6 @@ struct RunCall {
     #[serde(default)]
     #[schemars(description = "exec（默认）执行命令；read 读文件或续读输出；edit 精确替换。")]
     action: Action,
-    #[serde(default)]
-    #[schemars(description = "仅黄色操作、且用户已明确确认后设为 true。")]
-    confirm_yellow: bool,
     #[schemars(description = "exec：字面量参数向量，程序名放第一个元素。")]
     argv: Option<Vec<String>>,
     #[schemars(description = "exec：与 source 成对，脚本在只读沙箱里运行。")]
@@ -174,7 +171,6 @@ impl ClaudeSsh {
         let request = crate::run::RunRequest {
             window_id: auth.active_window_id(&session, &q.host),
             host: q.host.clone(),
-            confirm_yellow: q.confirm_yellow,
             argv: q.argv,
             language: q.language,
             source: q.source,
@@ -192,9 +188,8 @@ impl ClaudeSsh {
             &self.cache,
         )
         .await?;
-        let (red, yellow) = auth.remaining(&session, &q.host);
+        let red = auth.remaining(&session, &q.host);
         result["red"] = red.into();
-        result["yellow"] = yellow.into();
         Ok(Json(result))
     }
 
@@ -241,9 +236,9 @@ impl ClaudeSsh {
         } else {
             path
         };
-        // Operator-approved public trees and the release file need no window at all.
-        let public = public_tree(entry, &target) || target == "/usr/lib/os-release";
-        let gated = !public && sensitive(&target);
+        // Public read mode applies only to non-sensitive paths.
+        let gated = sensitive(&target);
+        let public = !gated && (public_tree(entry, &target) || target == "/usr/lib/os-release");
         if gated && self.red_grant(&session, &host).is_err() {
             return Err("red_window_required".into());
         }
@@ -270,9 +265,6 @@ impl ClaudeSsh {
                 crate::ssh::read(&self.pool, &host, cfg, &target, offset, limit, budget.deadline, public).await
             } => result?,
         };
-        if gated && self.red_grant(&session, &host).is_err() {
-            return Err("red_window_required".into());
-        }
         if truncated && text.is_empty() {
             return Err("limit 太小，无法容纳一个 UTF-8 字符".into());
         }
@@ -365,7 +357,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机上工作，风险等级由服务端按内容判定。action=exec 执行字面量 argv（程序名在第一个元素），或配合 language+source 在只读沙箱里跑脚本；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。普通读取与精确编辑直接执行；敏感路径、破坏性命令和未知命令会要求红窗或一次确认。默认超时 30 秒，范围 3–300 秒。"
+        description = "在目标主机上工作。action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,
@@ -462,16 +454,15 @@ impl ClaudeSsh {
                 &code,
             )
             .map_err(str::to_owned)?;
-        let (red, yellow) = auth.remaining(&session, &host);
+        let red = auth.remaining(&session, &host);
         value["host"] = json!(host);
         value["red"] = red.into();
-        value["yellow"] = yellow.into();
         value["hud"] = json!(format!("{host} 红窗已开 · {red}s"));
         Ok(Json(value))
     }
 
     #[tool(
-        description = "列出主机，以及本地是否已连接、红窗和黄窗剩余秒数。指定 host 时建立或复用 SSH 连接并实时采样系统与资源用量；不指定则不建任何连接。"
+        description = "列出主机，以及本地是否已连接、红窗剩余秒数。指定 host 时建立或复用 SSH 连接并实时采样系统与资源用量；不指定则不建任何连接。"
     )]
     async fn hosts(
         &self,
@@ -496,12 +487,11 @@ impl ClaudeSsh {
             } else {
                 entry["connected"] = self.pool.existing(&host.alias).await.is_some().into();
             }
-            let (red, yellow) = self
+            let red = self
                 .auth
                 .as_ref()
-                .map_or((0, 0), |a| a.remaining(&session, &host.alias));
+                .map_or(0, |a| a.remaining(&session, &host.alias));
             entry["red"] = red.into();
-            entry["yellow"] = yellow.into();
             hosts.push(entry);
         }
         if hosts.is_empty()
@@ -576,7 +566,7 @@ impl ServerHandler for ClaudeSsh {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("claude-ssh", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude-SSH 提供 hosts / run / transfer / totp。风险等级由服务端判定：绿色直接执行；黄色先说明影响、征得用户确认再传 confirm_yellow=true；红色先请用户给码并 totp verify。读取与精确编辑通常无需窗口，敏感路径和破坏性命令需要。")
+            .with_instructions("Claude-SSH 提供 hosts / run / transfer / totp 四个工具。argv 执行需要红窗（totp verify）；language+source 脚本在只读沙箱内运行无需红窗。读取和精确编辑通常直接执行，敏感路径需要红窗。")
     }
 }
 
@@ -612,7 +602,7 @@ mod tests {
         assert_eq!(names, ["alpha", "beta", "gamma"]);
         assert!(entries
             .iter()
-            .all(|e| e["connected"] == false && e["red"] == 0 && e["yellow"] == 0));
+            .all(|e| e["connected"] == false && e["red"] == 0));
         assert_eq!(result["hud"], "3 台主机 · 0 已连接");
     }
 
@@ -640,6 +630,12 @@ mod tests {
             "/etc/shadow",
             "/srv/certs/server.pem",
             "/opt/app/credentials.json",
+            "/opt/app/secrets.yaml",
+            "/opt/app/secrets/db.conf",
+            "/home/deploy/.kube/config",
+            "/home/deploy/.config/gcloud/application_default_credentials.json",
+            "/proc/self/environ",
+            "/srv/certs/truststore.jks",
         ] {
             assert!(sensitive(path), "{path}");
         }
@@ -649,8 +645,50 @@ mod tests {
             "/var/log/nginx/error.log",
             "/srv/app/README.md",
             "/srv/app/src/main.rs",
+            "/srv/app/credentials_checker.py",
+            "/srv/app/credentials.rs",
+            "/srv/app/secrets.rs",
+            "/srv/app/secrets-guide.md",
+            "/process/README.md",
         ] {
             assert!(!sensitive(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn sensitive_paths_are_gated_even_inside_public_read_roots() {
+        let mut config = Config::default();
+        let host = &mut config.hosts[0];
+        host.public_read_roots = vec!["/srv/app".into()];
+        host.ssh = Some(serde_json::from_value(json!({
+            "address": "127.0.0.1", "port": 22, "user": "fixture",
+            "identity_file": "/dev/null", "known_hosts_file": "/dev/null"
+        })).unwrap());
+        let path = "/srv/app/credentials.json";
+        assert!(public_tree(host, path));
+        let request = serde_json::from_value(json!({
+            "action": "read", "host": host.alias, "path": path
+        })).unwrap();
+        let config = Arc::new(config);
+        let server = ClaudeSsh::new(
+            config.clone(),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            Arc::new(crate::pool::Pool::new(&config).unwrap()),
+            None,
+            Arc::new(crate::run::Admission::new(false)),
+            Arc::default(),
+            Arc::default(),
+            None,
+            true,
+        );
+        let result = server
+            .read(
+                request,
+                "stdio".into(),
+                rmcp::model::Extensions::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(result.err().as_deref(), Some("red_window_required"));
     }
 }

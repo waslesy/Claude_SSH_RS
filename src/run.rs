@@ -1,4 +1,7 @@
 //! Synchronous managed execution. The SSH channel carries a fixed launcher; stdin carries argv/source.
+//!
+//! The sandbox (`systemd-run` with strict namespacing) is the only boundary for script execution.
+//! Command-string classification has been removed: argv-based execution requires a live red window.
 use std::{io, process::Stdio, time::Duration};
 
 use schemars::JsonSchema;
@@ -36,9 +39,6 @@ pub enum Language {
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
     pub host: String,
-    #[serde(default)]
-    #[schemars(description = "仅当服务端把该操作判为黄色、且用户已明确确认后设为 true。")]
-    pub confirm_yellow: bool,
     #[schemars(skip)]
     pub(crate) window_id: Option<String>,
     #[schemars(description = "字面量参数向量，程序名放第一个元素。")]
@@ -56,7 +56,6 @@ pub struct RunRequest {
 struct Task {
     deadline: Instant,
     input: Vec<u8>,
-    level: crate::classify::Level,
     sandboxed: bool,
 }
 
@@ -81,14 +80,13 @@ impl RunRequest {
         {
             return Err("cwd 必须为绝对路径");
         }
-        let (args, source, sandboxed, level) = match (&self.argv, &self.language, &self.source) {
+        let (args, source, sandboxed) = match (&self.argv, &self.language, &self.source) {
             (Some(a), None, None) if valid_argv(a) => {
                 let mut args = a.clone();
                 if let Some(program) = absolute(&args[0]) {
                     args[0] = program;
                 }
-                let level = crate::classify::grade(&args[0], &args[1..]);
-                (args, String::new(), false, level)
+                (args, String::new(), false)
             }
             (None, Some(lang), Some(src)) if src.len() <= MAX_SOURCE && !src.contains('\0') => {
                 // The sandbox is the constraint: no network, read-only system, only /logs.
@@ -101,7 +99,6 @@ impl RunRequest {
                     args.into_iter().map(str::to_owned).collect(),
                     src.clone(),
                     true,
-                    crate::classify::Level::Green,
                 )
             }
             _ => return Err("使用 argv 或 language + source，二选一；源码上限 64 KiB"),
@@ -118,7 +115,6 @@ impl RunRequest {
         Ok(Task {
             deadline: now + Duration::from_millis(budget),
             input,
-            level,
             sandboxed,
         })
     }
@@ -134,30 +130,28 @@ pub fn not_started(host: &str, reason: &str) -> Value {
     json!({"host":host,"state":"not_started","reason":reason})
 }
 
-/// A refused or aborted run still reports the server-side grade and one summary line.
-fn blocked(host: &str, level: crate::classify::Level, reason: &str) -> Value {
+/// A refused or aborted run still reports one summary line.
+fn blocked(host: &str, reason: &str) -> Value {
     let mut value = not_started(host, reason);
-    value["risk"] = json!(level.name());
-    value["hud"] = json!(format!("{host} {} · not_started · {reason}", level.name()));
+    value["hud"] = json!(format!("{host} not_started · {reason}"));
     value
 }
 
 /// The single header line every `run` result carries.
-fn one_line(host: &str, level: crate::classify::Level, v: &Value, start: Instant) -> String {
+fn one_line(host: &str, v: &Value, start: Instant) -> String {
     let elapsed = start.elapsed().as_millis();
-    let level = level.name();
     match v["state"].as_str().unwrap_or_default() {
         "exited" => format!(
-            "{host} {level} · exit {} · {} 行 · {elapsed}ms",
+            "{host} · exit {} · {} 行 · {elapsed}ms",
             v["exit_code"].as_u64().unwrap_or_default(),
             v["stdout"].as_str().map_or(0, |text| text.lines().count()),
         ),
         "signaled" => format!(
-            "{host} {level} · 信号 {} · {elapsed}ms",
+            "{host} · 信号 {} · {elapsed}ms",
             v["signal"].as_u64().unwrap_or_default()
         ),
         state => format!(
-            "{host} {level} · {state} · {}",
+            "{host} · {state} · {}",
             v["reason"].as_str().unwrap_or("-")
         ),
     }
@@ -194,47 +188,43 @@ pub async fn execute(
     let task = q.prepare(start)?;
     let sandbox = if task.sandboxed {
         let Some(profile) = profile else {
-            return Ok(blocked(host, task.level, "read_only_runtime_unavailable"));
+            return Ok(blocked(host, "read_only_runtime_unavailable"));
         };
         Some(profile)
     } else {
         None
     };
+    // Scripts run inside the sandbox and need no red window.
+    // argv-based execution always requires a live red window.
     let id = q.window_id.as_deref().unwrap_or_default();
-    let red = task.level == crate::classify::Level::Red;
-    let yellow = task.level == crate::classify::Level::Yellow;
-    // A red operation needs an installed seed; without one it cannot be authorized at all.
-    if red && !auth.installed() {
-        return Ok(blocked(host, task.level, "totp_not_configured"));
-    }
-    // Without a per-client session there is no window to consult: refuse rather
-    // than fall back to a window shared by the whole account.
-    if (red || yellow) && session.is_empty() {
-        return Ok(blocked(host, task.level, "client_identity_required"));
-    }
-    // Reject before opening any SSH channel. Recheck just before GO.
-    if red && !auth.is_active(id, session, host) {
-        return Ok(blocked(host, task.level, "red_window_required"));
-    }
-    if yellow && !auth.yellow(&crate::auth::Scope::new(session, host), q.confirm_yellow) {
-        return Ok(blocked(host, task.level, "yellow_confirmation_required"));
+    if !task.sandboxed {
+        if !auth.installed() {
+            return Ok(blocked(host, "totp_not_configured"));
+        }
+        if session.is_empty() {
+            return Ok(blocked(host, "client_identity_required"));
+        }
+        if !auth.is_active(id, session, host) {
+            return Ok(blocked(host, "red_window_required"));
+        }
     }
 
     let reserve = Duration::from_millis(RETURN_MARGIN_MS);
     let setup_deadline = task.deadline - reserve;
     let _slot = tokio::select! {biased;
-        _=cancelled.cancelled()=>return Ok(blocked(host, task.level, "cancelled")),
-        _=tokio::time::sleep_until(setup_deadline)=>return Ok(blocked(host, task.level, "setup_timeout")),
+        _=cancelled.cancelled()=>return Ok(blocked(host, "cancelled")),
+        _=tokio::time::sleep_until(setup_deadline)=>return Ok(blocked(host, "setup_timeout")),
         p=global.active.acquire()=>p.map_err(|_|"执行队列已关闭")?,
     };
-    if red && !auth.is_active(id, session, host) {
-        return Ok(blocked(host, task.level, "red_window_required"));
+    // Recheck the red window just before we open an SSH channel.
+    if !task.sandboxed && !auth.is_active(id, session, host) {
+        return Ok(blocked(host, "red_window_required"));
     }
-    let socket = match tokio::select! {biased;_=cancelled.cancelled()=>return Ok(blocked(host, task.level, "cancelled")),s=pool.socket(host,config,setup_deadline)=>s}
+    let socket = match tokio::select! {biased;_=cancelled.cancelled()=>return Ok(blocked(host, "cancelled")),s=pool.socket(host,config,setup_deadline)=>s}
     {
         Ok(s) => s,
         Err(e) => {
-            let mut value = blocked(host, task.level, "ssh_connect_failed");
+            let mut value = blocked(host, "ssh_connect_failed");
             value["detail"] = json!(e);
             return Ok(value);
         }
@@ -243,7 +233,7 @@ pub async fn execute(
         .saturating_duration_since(Instant::now())
         .as_millis();
     if runtime_ms < 100 {
-        return Ok(blocked(host, task.level, "setup_timeout"));
+        return Ok(blocked(host, "setup_timeout"));
     }
     // No user-provided text appears in this command. The fixed unit serializes even
     // across HTTP disconnects; its RuntimeMaxSec includes the worker's stdin wait.
@@ -257,14 +247,14 @@ pub async fn execute(
         if sandbox.is_some() { " sandbox" } else { "" }
     );
     if cancelled.is_cancelled() {
-        return Ok(blocked(host, task.level, "cancelled"));
+        return Ok(blocked(host, "cancelled"));
     }
     let mut child = match ssh::channel(socket, config, &cmd)
         .stdin(Stdio::piped())
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return Ok(blocked(host, task.level, "ssh_launch_failed")),
+        Err(_) => return Ok(blocked(host, "ssh_launch_failed")),
     };
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
@@ -300,12 +290,10 @@ pub async fn execute(
             let go = tokio::select! { biased;
                 _ = cancelled.cancelled() => Ok(Err("cancelled")),
                 result = timeout_at(setup_deadline, async {
-                    if red {
-                        auth.send_go(id, session, host, &mut stdin).await
-                    } else if yellow {
-                        auth.send_yellow_go(&crate::auth::Scope::new(session, host), &mut stdin).await
-                    } else {
+                    if task.sandboxed {
                         stdin.write_all(&[1]).await.map_err(|_| "ssh_stream_closed")
+                    } else {
+                        auth.send_go(id, session, host, &mut stdin).await
                     }
                 }) => result,
             };
@@ -352,15 +340,15 @@ pub async fn execute(
             } else {
                 before_go
             };
-            let mut v = blocked(host, task.level, reason);
+            let mut v = blocked(host, reason);
             if !text.is_empty() {
                 v["detail"] = json!(text);
             }
             v
         }
-        Some(Err(_)) if !sent => blocked(host, task.level, "setup_timeout"),
-        Some(Ok(_)) if !sent => blocked(host, task.level, before_go),
-        None if !sent => blocked(host, task.level, "cancelled"),
+        Some(Err(_)) if !sent => blocked(host, "setup_timeout"),
+        Some(Ok(_)) if !sent => blocked(host, before_go),
+        None if !sent => blocked(host, "cancelled"),
         _ => json!({"state":"unknown", "reason":"no_confirmed_terminal_state"}),
     };
     if result_is_unknown(&response) {
@@ -373,12 +361,11 @@ pub async fn execute(
     out.truncated |= progress::fold(out.retained.memory(), &mut out.data, PREVIEW);
     err.truncated |= progress::fold(err.retained.memory(), &mut err.data, PREVIEW);
     response["host"] = json!(host);
-    response["risk"] = json!(task.level.name());
     response["stdout"] = json!(out.text());
     response["stderr"] = json!(err.text());
     response["stdout_truncated"] = json!(out.truncated);
     response["stderr_truncated"] = json!(err.truncated);
-    response["hud"] = json!(one_line(host, task.level, &response, start));
+    response["hud"] = json!(one_line(host, &response, start));
     if out.truncated || err.truncated {
         let incomplete = result_is_unknown(&response);
         let missing = [
@@ -387,7 +374,7 @@ pub async fn execute(
         ];
         response["stdout_partial"] = json!(missing[0]);
         response["stderr_partial"] = json!(missing[1]);
-        match cache.insert(out.retained, err.retained, missing, red.then(|| host.clone())) {
+        match cache.insert(out.retained, err.retained, missing, (!task.sandboxed).then(|| host.clone())) {
             Ok(id) => response["output_id"] = json!(id),
             Err(_) => response["output_cache_unavailable"] = json!(true),
         }
@@ -529,41 +516,7 @@ mod tests {
         assert_eq!(diag.text(), "z".repeat(PREVIEW));
     }
     #[test]
-    fn server_side_grading_replaces_the_caller_risk_field() {
-        let task = |v: Value| {
-            serde_json::from_value::<RunRequest>(v)
-                .unwrap()
-                .prepare(Instant::now())
-                .unwrap()
-        };
-        for args in [
-            json!(["ps", "-e"]),
-            json!(["free", "-h"]),
-            json!(["df", "-h", "/"]),
-        ] {
-            let task = task(json!({"host":"fixture","argv":args}));
-            assert_eq!(task.level, crate::classify::Level::Green);
-            assert!(!task.sandboxed);
-            let spec: Value = serde_json::from_slice(&task.input[4..]).unwrap();
-            assert!(spec["argv"][0].as_str().unwrap().starts_with("/usr/bin/"));
-        }
-        for (argv, level) in [
-            (json!(["rm", "-rf", "/tmp/x"]), crate::classify::Level::Red),
-            (json!(["/tmp/private"]), crate::classify::Level::Red),
-            (json!(["cp", "/tmp/a", "/tmp/b"]), crate::classify::Level::Yellow),
-            (json!(["frobnicate", "--payload", "x"]), crate::classify::Level::Yellow),
-        ] {
-            assert_eq!(task(json!({"host":"fixture","argv":argv})).level, level);
-        }
-        // The request no longer carries a risk field at all.
-        assert!(serde_json::from_value::<RunRequest>(
-            json!({"host":"fixture","risk":"green","argv":["id"]})
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn sandboxed_scripts_are_green_because_the_sandbox_is_the_constraint() {
+    fn sandboxed_scripts_run_in_sandbox_argv_does_not() {
         for language in ["python", "js", "shell"] {
             let task = serde_json::from_value::<RunRequest>(json!({
                 "host":"local", "language":language, "source":""
@@ -572,8 +525,19 @@ mod tests {
             .prepare(Instant::now())
             .unwrap();
             assert!(task.sandboxed);
-            assert_eq!(task.level, crate::classify::Level::Green);
         }
+        let argv_task = serde_json::from_value::<RunRequest>(json!({
+            "host":"local", "argv":["id"]
+        }))
+        .unwrap()
+        .prepare(Instant::now())
+        .unwrap();
+        assert!(!argv_task.sandboxed);
+        // confirm_yellow no longer exists in the schema.
+        assert!(serde_json::from_value::<RunRequest>(
+            json!({"host":"fixture","confirm_yellow":true,"argv":["id"]})
+        )
+        .is_err());
         let long = "x".repeat(MAX_SOURCE + 1);
         assert!(serde_json::from_value::<RunRequest>(json!({
             "host":"local", "language":"python", "source":long

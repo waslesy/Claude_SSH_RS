@@ -20,8 +20,6 @@ use subtle::ConstantTimeEq;
 
 const STEP_SECS: u64 = 30;
 const IDLE: Duration = Duration::from_secs(300);
-const YELLOW_IDLE: Duration = Duration::from_secs(60);
-const YELLOW_HARD: Duration = Duration::from_secs(600);
 const HARD: Duration = Duration::from_secs(1800);
 const MAX_WINDOWS: usize = 32;
 const FAILURE_PERIOD: Duration = Duration::from_secs(60);
@@ -79,7 +77,6 @@ struct Store {
     windows: HashMap<String, Window>,
     last_step: u64,
     failures: VecDeque<Instant>,
-    yellow: HashMap<Scope, Active>,
 }
 
 struct Window {
@@ -135,7 +132,6 @@ fn code_for(secret: &[u8], step: u64) -> u32 {
 impl Store {
     fn prune(&mut self, now: Instant) {
         self.windows.retain(|_, w| now < w.expiry());
-        self.yellow.retain(|_, w| now < w.expires());
     }
 
     fn consume(
@@ -330,7 +326,6 @@ impl Auth {
                 // Refuse every step that could have been accepted before this startup.
                 last_step: startup_step.saturating_add(1),
                 failures: VecDeque::new(),
-                yellow: HashMap::new(),
             }),
         }
     }
@@ -408,13 +403,14 @@ impl Auth {
             return Err("配对已过期或不存在");
         }
         let mut accepted = None;
-        for step in counter().saturating_sub(1)..=counter().saturating_add(1) {
+        let step = counter();
+        for s in step.saturating_sub(1)..=step.saturating_add(1) {
             if bool::from(
-                format!("{:06}", code_for(&pending.0, step))
+                format!("{:06}", code_for(&pending.0, s))
                     .as_bytes()
                     .ct_eq(code.as_bytes()),
             ) {
-                accepted = Some(step);
+                accepted = Some(s);
             }
         }
         let step = accepted.ok_or("totp_rejected")?;
@@ -476,34 +472,8 @@ impl Auth {
         Ok(response)
     }
 
-    pub fn yellow(&self, scope: &Scope, confirm: bool) -> bool {
-        self.yellow_at(scope, confirm, Instant::now)
-    }
-
-    fn yellow_at(&self, scope: &Scope, confirm: bool, clock: impl FnOnce() -> Instant) -> bool {
-        let mut store = self.store.lock().unwrap();
-        let now = clock();
-        store.prune(now);
-        if store.windows.values().any(|window| &window.scope == scope)
-            || store.yellow.contains_key(scope)
-        {
-            return true;
-        }
-        if confirm && store.yellow.len() < MAX_WINDOWS {
-            store.yellow.insert(
-                scope.clone(),
-                Active {
-                    idle_until: now + YELLOW_IDLE,
-                    hard_until: now + YELLOW_HARD,
-                },
-            );
-            return true;
-        }
-        false
-    }
-
-    /// Remaining seconds in this session's red and yellow window for one host.
-    pub fn remaining(&self, session: &str, host: &str) -> (u64, u64) {
+    /// Remaining seconds in this session's red window for one host.
+    pub fn remaining(&self, session: &str, host: &str) -> u64 {
         let mut store = self.store.lock().unwrap();
         let now = Instant::now();
         store.prune(now);
@@ -515,50 +485,11 @@ impl Auth {
                 .div_ceil(1_000_000_000) as u64
         };
         let scope = Scope::new(session, host);
-        (
-            store
-                .windows
-                .values()
-                .find(|w| w.scope == scope)
-                .map_or(0, |w| seconds(&w.active)),
-            store.yellow.get(&scope).map_or(0, seconds),
-        )
-    }
-
-    #[cfg(test)]
-    pub fn close_scope(&self, scope: &Scope) {
-        let mut store = self.store.lock().unwrap();
-        store.windows.retain(|_, window| &window.scope != scope);
-        store.yellow.remove(scope);
-    }
-
-    pub async fn send_yellow_go(
-        &self,
-        scope: &Scope,
-        pipe: &mut (impl tokio::io::AsyncWrite + Unpin),
-    ) -> Result<(), &'static str> {
-        std::future::poll_fn(|cx| {
-            use std::{pin::Pin, task::Poll};
-            let mut store = self.store.lock().unwrap();
-            let now = Instant::now();
-            store.prune(now);
-            let live = store.windows.values().any(|w| &w.scope == scope)
-                || store.yellow.contains_key(scope);
-            if !live {
-                return Poll::Ready(Err("yellow_confirmation_required"));
-            }
-            match Pin::new(&mut *pipe).poll_write(cx, &[1]) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(1)) => {
-                    if let Some(window) = store.yellow.get_mut(scope) {
-                        window.idle_until = now + YELLOW_IDLE;
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                _ => Poll::Ready(Err("ssh_stream_closed")),
-            }
-        })
-        .await
+        store
+            .windows
+            .values()
+            .find(|w| w.scope == scope)
+            .map_or(0, |w| seconds(&w.active))
     }
 
     pub fn active_window_id(&self, session: &str, host: &str) -> Option<String> {
@@ -687,16 +618,6 @@ mod tests {
 
     const KEY: &[u8] = b"12345678901234567890";
 
-    fn auth() -> Auth {
-        Auth::from_secret(
-            "owner".into(),
-            String::new(),
-            KEY.to_vec(),
-            PathBuf::from("/nonexistent/seed"),
-            0,
-        )
-    }
-
     fn seeded(startup_step: u64) -> Auth {
         Auth::from_secret(
             "owner".into(),
@@ -724,8 +645,8 @@ mod tests {
         assert!(a.active_window_id("s2", "host").is_none());
         assert!(!a.is_active(&id, "s2", "host"));
         assert!(!a.is_active(&id, "s1", "other"));
-        assert_eq!(a.remaining("s1", "host"), (300, 0));
-        assert_eq!(a.remaining("s2", "host"), (0, 0));
+        assert_eq!(a.remaining("s1", "host"), 300);
+        assert_eq!(a.remaining("s2", "host"), 0);
         // One code is consumed once for the whole process, across sessions.
         assert!(open("s2", "host", &code).is_err());
         assert_eq!(a.store.lock().unwrap().windows.len(), 1);
@@ -791,86 +712,6 @@ mod tests {
             ),
             Ok(())
         );
-    }
-
-    #[tokio::test]
-    async fn yellow_dispatch_requires_a_live_grant_for_the_same_session_and_host() {
-        let auth = auth();
-        let mine = Scope::new("a", "host");
-        let mut bytes = Vec::new();
-        assert!(auth.yellow(&mine, true));
-        assert_eq!(
-            auth.send_yellow_go(&Scope::new("b", "host"), &mut bytes).await,
-            Err("yellow_confirmation_required")
-        );
-        assert!(bytes.is_empty());
-        assert_eq!(auth.send_yellow_go(&mine, &mut bytes).await, Ok(()));
-        auth.close_scope(&mine);
-        assert_eq!(
-            auth.send_yellow_go(&mine, &mut bytes).await,
-            Err("yellow_confirmation_required")
-        );
-        assert_eq!(bytes, [1]);
-    }
-
-    #[test]
-    fn yellow_windows_do_not_leak_between_clients() {
-        let auth = auth();
-        assert!(auth.yellow(&Scope::new("pc", "host"), true));
-        assert_eq!(auth.remaining("pc", "host"), (0, 60));
-        assert_eq!(auth.remaining("phone", "host"), (0, 0));
-        assert!(!auth.yellow(&Scope::new("phone", "host"), false));
-        assert_eq!(auth.remaining("phone", "host"), (0, 0));
-        // A red window in one session does not authorize the yellow path of another.
-        let code = format!("{:06}", code_for(KEY, counter()));
-        let opened = auth.open_window(Scope::new("pc", "other"), "test".into(), &code);
-        assert!(opened.is_ok());
-        assert!(!auth.yellow(&Scope::new("phone", "other"), false));
-    }
-
-    #[tokio::test]
-    async fn yellow_dispatch_slides_idle_but_preserves_hard_expiry() {
-        let auth = auth();
-        for remaining in [1, 30, 120, 599] {
-            let now = Instant::now();
-            let hard_until = now + Duration::from_secs(remaining);
-            let scope = Scope::new("host", "host");
-            auth.store.lock().unwrap().yellow.insert(scope.clone(), Active {
-                idle_until: now + Duration::from_secs(1),
-                hard_until,
-            });
-            auth.send_yellow_go(&scope, &mut Vec::new()).await.unwrap();
-            let store = auth.store.lock().unwrap();
-            let window = &store.yellow[&scope];
-            assert!(window.idle_until >= now + YELLOW_IDLE);
-            assert_eq!(window.hard_until, hard_until);
-            assert_eq!(window.expires(), window.idle_until.min(hard_until));
-        }
-    }
-
-    #[test]
-    fn yellow_is_scope_bound_and_does_not_extend_either_window() {
-        let auth = auth();
-        let now = Instant::now();
-        let yellow = |session: &str, confirm, sec| {
-            auth.yellow_at(&Scope::new(session, "a"), confirm, || now + Duration::from_secs(sec))
-        };
-        assert!(!yellow("s", false, 0));
-        assert!(yellow("s", true, 0));
-        assert!(!yellow("t", false, 1));
-        assert!(!auth.is_active("a", "s", "a"));
-        assert!(yellow("s", true, 59));
-        assert!(!yellow("s", false, 60));
-        auth.store.lock().unwrap().windows.insert(
-            "red".into(),
-            Window { scope: Scope::new("t", "a"), active: Active::new(now) },
-        );
-        assert!(yellow("t", false, 299));
-        assert!(!yellow("s", false, 299));
-        assert!(!yellow("t", false, 300));
-        assert!(yellow("s", true, 300));
-        auth.close_scope(&Scope::new("s", "a"));
-        assert!(!yellow("s", false, 300));
     }
 
     #[test]

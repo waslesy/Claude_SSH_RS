@@ -136,10 +136,25 @@ async fn main() -> anyhow::Result<()> {
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let identity = identity.clone();
                     async move {
-                        let mut headers = req.headers().get_all(auth::PRINCIPAL_HEADER).iter();
-                        let valid = headers.next().and_then(|v| v.to_str().ok())
-                            == Some(identity.principal.as_str())
-                            && headers.next().is_none();
+                        // Prefer standard Bearer token; fall back to legacy principal header
+                        // so older clients that can't set Authorization still work.
+                        let expected = identity.principal.as_str();
+                        let bearer_token = {
+                            let mut it = req.headers().get_all(axum::http::header::AUTHORIZATION).iter();
+                            let v = it.next().and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.strip_prefix("Bearer "));
+                            v.filter(|_| it.next().is_none()).map(str::to_owned)
+                        };
+                        let legacy_token = {
+                            let mut it = req.headers().get_all(auth::PRINCIPAL_HEADER).iter();
+                            let v = it.next().and_then(|v| v.to_str().ok());
+                            v.filter(|_| it.next().is_none()).map(str::to_owned)
+                        };
+                        let valid = match (bearer_token, legacy_token) {
+                            (Some(t), _) => t == expected,
+                            (None, Some(t)) => t == expected,
+                            (None, None) => false,
+                        };
                         if !valid {
                             use axum::response::IntoResponse;
                             return axum::http::StatusCode::UNAUTHORIZED.into_response();
