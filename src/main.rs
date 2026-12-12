@@ -22,6 +22,43 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::mcp::ClaudeSsh;
 
+async fn with_read_guard(
+    cancelled: CancellationToken,
+    next: impl Future<Output = axum::response::Response>,
+) -> axum::response::Response {
+    use futures_util::StreamExt;
+    let guard = cancelled.drop_guard();
+    // Stateful MCP returns SSE headers before the read finishes. Keep the guard
+    // in the body stream, including while waiting for its very first event.
+    next.await.map(move |body| {
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _keep_alive = &guard;
+            chunk
+        }))
+    })
+}
+
+#[tokio::test]
+async fn read_guard_follows_stream_until_disconnect() {
+    use axum::body::{Body, Bytes};
+    use futures_util::{StreamExt, stream};
+    let token = CancellationToken::new();
+    let body = Body::from_stream(
+        stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"data: progress\n\n",
+        ))])
+        .chain(stream::pending()),
+    );
+    let response =
+        with_read_guard(token.clone(), async { axum::response::Response::new(body) }).await;
+    let mut stream = response.into_body().into_data_stream();
+    assert!(!token.is_cancelled(), "read cancelled at response headers");
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(!token.is_cancelled());
+    drop(stream);
+    assert!(token.is_cancelled());
+}
+
 // The I/O-bound gateway does not need one worker per available CPU.
 #[tokio::main(worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
@@ -107,10 +144,9 @@ async fn main() -> anyhow::Result<()> {
             .layer(axum::middleware::from_fn(
                 |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
                     let cancelled = CancellationToken::new();
-                    let _guard = cancelled.clone().drop_guard();
                     req.extensions_mut().insert(mcp::ReadBudget {
                         deadline: tokio::time::Instant::now() + ssh::IO_BUDGET,
-                        cancelled,
+                        cancelled: cancelled.clone(),
                     });
                     // Authorization is per logical session, never per account.
                     let session = session_of(&req);
@@ -125,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
                         );
                     }
                     req.extensions_mut().insert(mcp::SessionKey(session));
-                    next.run(req).await
+                    with_read_guard(cancelled, next.run(req)).await
                 },
             ));
     let auth_for_pairing = auth.clone();
