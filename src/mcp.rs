@@ -364,7 +364,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机上工作。action=diagnose + service 按需查询授权服务的状态、退出原因、重启次数、内存上限和错误类别；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
+        description = "在目标主机上工作。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,
@@ -387,7 +387,7 @@ impl ClaudeSsh {
                 let _permit = self.read_slots.try_acquire().map_err(|_| "busy")?;
                 let data = tokio::select! { biased;
                     _ = cancelled.cancelled() => return Err("cancelled".into()),
-                    reply = crate::ssh::exchange(&self.pool,&q.host,cfg,crate::service::command(&unit),None,4096) => reply?,
+                    reply = crate::ssh::exchange(&self.pool,&q.host,cfg,crate::service::command(&unit),None,16384) => reply?,
                 };
                 crate::service::parse(&unit,&data).map(Json)
             }
