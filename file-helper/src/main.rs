@@ -278,6 +278,33 @@ fn apply_inner(
     }
     Ok(json!({"offset":at,"persisted":at,"done":at==q.total}))
 }
+// Read only the requested bytes, so a buffered read cannot hide a later frame from poll.
+fn receive(mut dst: &mut [u8], deadline: std::time::Instant, between_frames: bool) -> Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = io::stdin();
+    let mut clean_eof = between_frames;
+    while !dst.is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout = Timespec {
+            tv_sec: remaining.as_secs() as _,
+            tv_nsec: remaining.subsec_nanos() as _,
+        };
+        if remaining.is_zero()
+            || poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&timeout))? == 0
+        {
+            ensure!(clean_eof, "partial upload frame timed out");
+            return Ok(false);
+        }
+        let n = rustix::io::read(&stdin, &mut *dst)?;
+        if n == 0 {
+            ensure!(clean_eof, "partial upload frame");
+            return Ok(false);
+        }
+        clean_eof = false;
+        dst = &mut dst[n..];
+    }
+    Ok(true)
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args = args
@@ -312,11 +339,13 @@ fn main() -> Result<()> {
     ensure!(mode == "stream" && rest.len() == 2);
     let total = rest[1].parse::<u64>()?;
     ensure!(total <= LIMIT);
-    let mut input = io::stdin().lock();
     let mut buf = Vec::new();
     let mut h = [0; 12];
-    while input.read(&mut h[..1])? == 1 {
-        input.read_exact(&mut h[1..])?;
+    loop {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        if !receive(&mut h, deadline, true)? {
+            break;
+        }
         let offset = u64::from_be_bytes(h[..8].try_into()?);
         let size = u32::from_be_bytes(h[8..].try_into()?) as usize;
         ensure!(
@@ -330,7 +359,7 @@ fn main() -> Result<()> {
         if buf.len() < size {
             buf.resize(size, 0);
         }
-        input.read_exact(&mut buf[..size])?;
+        receive(&mut buf[..size], deadline, false)?;
         let v = apply(
             path,
             ticket,
