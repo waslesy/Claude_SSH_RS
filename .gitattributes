@@ -1,1 +1,2 @@
 tests/native_isolation.sh text eol=lf
+tests/lease_wire.sh text eol=lf

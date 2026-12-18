@@ -53,7 +53,8 @@ const BLOCK: usize = 65536;
 const BATCH: usize = 8 * BLOCK;
 const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
 const PENDING: Duration = Duration::from_secs(600);
-const SESSION: Duration = Duration::from_secs(3600);
+const IDLE: Duration = Duration::from_secs(3600);
+const LIFETIME: Duration = Duration::from_secs(86400);
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
@@ -81,12 +82,30 @@ struct Ticket {
 }
 struct Grant {
     deadline: Instant,
+    expires: Option<Instant>,
     password: String,
     failures: u8,
     cookie: Option<String>,
     upload: Option<(u64, String)>,
     completion: Completion,
     writer: Option<(Instant, tokio::process::Child)>,
+}
+impl Grant {
+    fn redeem(&mut self, token: String, now: Instant) {
+        self.cookie = Some(token);
+        self.password.clear();
+        self.expires = Some(now + LIFETIME);
+        self.progress(now);
+    }
+
+    // Called under the exclusive grant only on redemption or admitted I/O.
+    // A long response cannot refresh HTTP headers. The cookie lives until the
+    // absolute cap; the server enforces the shorter inactivity limit.
+    fn progress(&mut self, now: Instant) {
+        if let Some(cap) = self.expires {
+            self.deadline = (now + IDLE).min(cap);
+        }
+    }
 }
 #[derive(PartialEq, Eq)]
 enum Completion {
@@ -133,6 +152,7 @@ impl Transfers {
                 dir: q.direction,
                 gate: Arc::new(AsyncMutex::new(Grant {
                     deadline: Instant::now() + PENDING,
+                    expires: None,
                     password: password.clone(),
                     failures: 0,
                     cookie: None,
@@ -462,7 +482,12 @@ async fn view(
     } else {
         return page(S::NOT_FOUND, "链接已兑换或失效");
     };
-    page(S::OK, &format!("{head}{body}"))
+    page(
+        S::OK,
+        &format!(
+            "{head}{body}<p>兑换后请使用同一浏览器。传输空闲 1 小时或兑换满 24 小时后，需重新申请链接。</p>"
+        ),
+    )
 }
 #[derive(Deserialize)]
 struct Redeem {
@@ -502,15 +527,13 @@ async fn redeem(
     let Ok(token) = pending_id() else {
         return page(S::INTERNAL_SERVER_ERROR, "生成会话失败");
     };
-    g.cookie = Some(token.clone());
-    g.password.clear();
-    g.deadline = Instant::now() + SESSION;
+    g.redeem(token.clone(), Instant::now());
     let secure = if state.auth.origin().starts_with("https://") {
         "; Secure"
     } else {
         ""
     };
-    guarded((S::SEE_OTHER, [(header::LOCATION,format!("/file/{key}/")),(header::SET_COOKIE,format!("claude_transfer={token}; HttpOnly; SameSite=Strict; Max-Age={}; Path=/file/{key}/{secure}",SESSION.as_secs()))]).into_response())
+    guarded((S::SEE_OTHER, [(header::LOCATION,format!("/file/{key}/")),(header::SET_COOKIE,format!("claude_transfer={token}; HttpOnly; SameSite=Strict; Max-Age={}; Path=/file/{key}/{secure}",LIFETIME.as_secs()))]).into_response())
 }
 fn get_u64(headers: &HeaderMap, k: &str) -> Option<u64> {
     headers.get(k)?.to_str().ok()?.parse().ok()
@@ -654,6 +677,7 @@ async fn put(
     match reply {
         Ok(Ok(v)) if v.get("error").is_some() => remote_error(v),
         Ok(Ok(v)) if v["done"] == true && v["offset"] == total => {
+            g.progress(Instant::now());
             state.confirm(&t, &key, &mut g).await;
             published(total, identity)
         }
@@ -663,6 +687,7 @@ async fn put(
                 && v["offset"] == offset + body.len() as u64
                 && offset + (body.len() as u64) < total =>
         {
+            g.progress(Instant::now());
             api(S::OK, v)
         }
         _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
@@ -751,7 +776,7 @@ async fn download(
     }
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
-        let (_slot, _grant) = (slot, g);
+        let (_slot, mut grant) = (slot, g);
         let mut remaining = end - start;
         while remaining > 0 {
             let result = tokio::select! {
@@ -762,6 +787,7 @@ async fn download(
             if !matches!(timeout(ssh::IO_BUDGET, tx.send(result)).await, Ok(Ok(()))) || failed {
                 break;
             }
+            grant.progress(Instant::now());
         }
     });
     let stream =
@@ -894,6 +920,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transfer_progress_is_bounded_and_cookie_checks_do_not_renew() {
+        let start = Instant::now();
+        let mut g = Grant {
+            deadline: start + PENDING,
+            expires: None,
+            password: String::new(),
+            failures: 0,
+            cookie: None,
+            upload: None,
+            completion: Completion::Pending,
+            writer: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "claude_transfer=fixture".parse().unwrap());
+        assert!(!cookie_ok(&headers, &g));
+        g.redeem("fixture".into(), start);
+        assert!(cookie_ok(&headers, &g));
+        assert_eq!(g.deadline, start + IDLE);
+        for i in 1..=50 {
+            let now = start + IDLE * i / 2;
+            g.progress(now);
+            assert_eq!(g.deadline, (now + IDLE).min(start + LIFETIME));
+        }
+        assert_eq!(g.deadline, start + LIFETIME);
+        g.deadline = Instant::now();
+        assert!(!cookie_ok(&headers, &g));
+    }
     #[test]
     fn single_range_boundaries() {
         assert_eq!(single_range("bytes=-2", 5), Some((3, 5)));
