@@ -155,6 +155,32 @@ struct Frame<'a> {
     body: &'a [u8],
 }
 fn apply(path: &str, ticket: &str, mode: &str, frame: Option<Frame<'_>>) -> Result<Value> {
+    let mut linked = false;
+    match apply_inner(path, ticket, mode, frame, &mut linked) {
+        Err(e) if !linked => {
+            let errno = e.downcast_ref::<Errno>().copied().or_else(|| {
+                e.downcast_ref::<io::Error>()
+                    .and_then(|err| err.raw_os_error().map(Errno::from_raw_os_error))
+            });
+            let error = match errno {
+                Some(Errno::NOSPC | Errno::DQUOT) => "storage_full",
+                Some(Errno::ACCESS | Errno::PERM | Errno::ROFS) => "permission_denied",
+                Some(Errno::AGAIN) => "busy",
+                Some(Errno::EXIST) if mode == "stream" => "destination_exists",
+                _ => return Err(e),
+            };
+            Ok(json!({"error":error}))
+        }
+        result => result,
+    }
+}
+fn apply_inner(
+    path: &str,
+    ticket: &str,
+    mode: &str,
+    frame: Option<Frame<'_>>,
+    linked: &mut bool,
+) -> Result<Value> {
     let t = match Target::open(path) {
         Ok(t) => t,
         Err(e) => match e.downcast_ref::<Errno>().copied() {
@@ -242,6 +268,8 @@ fn apply(path: &str, ticket: &str, mode: &str, frame: Option<Frame<'_>>) -> Resu
             return Ok(json!({"error":"checksum_mismatch","offset":0,"persisted":0}));
         }
         fs::linkat(&t.dir, part.as_str(), &t.dir, t.name, AtFlags::empty())?;
+        // After link, all failures require a status query; never suggest replay.
+        *linked = true;
         t.sync_dir()?;
         t.file(&receipt, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY)?
             .sync_all()?;
