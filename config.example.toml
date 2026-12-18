@@ -21,7 +21,7 @@ alias = "bench-gamma"
 
 # 如需启用 run，将 run_enabled = true 写在对应 [[hosts]] 中、[hosts.ssh] 前。
 # 主机可选配置 green_scripts。root 是目标机专用的、由管理员维护的最小运行时根目录。
-# 其中只放可信解释器、运行库及工具。logs 仅列获准的普通文件，脚本从 /logs/<文件名> 读取。
+# 其中只放可信解释器、运行库及工具。logs 可省略，缺失文件跳过，仅列获准的普通文件，脚本从 /logs/<文件名> 读取。
 # [hosts.green_scripts]
 # root = "/opt/claude-ssh-readonly-root"
 # logs = ["/var/log/myapp/access.log"]

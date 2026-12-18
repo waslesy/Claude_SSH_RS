@@ -405,18 +405,22 @@ fn sandbox_options(profile: &GreenScripts) -> (String, String) {
         ),
         profile.root
     );
-    for log in &profile.logs {
-        let name = log.rsplit('/').next().unwrap();
-        write!(
-            preflight,
-            "test -f {log} && test \"$(/usr/bin/realpath -e -- {log})\" = {log} || exit 1; "
-        )
-        .unwrap();
-        write!(
-            opts,
-            " --property=BindReadOnlyPaths={log}:/logs/{name}:norbind"
-        )
-        .unwrap();
+    if !profile.logs.is_empty() {
+        preflight.push_str("set --; ");
+        for log in &profile.logs {
+            let name = log.rsplit('/').next().unwrap();
+            write!(
+                preflight,
+                concat!(
+                    "if test -e {0} || test -L {0}; then ",
+                    "test -f {0} && test \"$(/usr/bin/realpath -e -- {0})\" = {0} || exit 1; ",
+                    "set -- \"$@\" --property=BindReadOnlyPaths=-{0}:/logs/{1}:norbind; fi; "
+                ),
+                log, name
+            )
+            .unwrap();
+        }
+        opts.push_str(" \"$@\"");
     }
     (preflight, opts)
 }
@@ -547,6 +551,31 @@ mod tests {
         assert!(text.starts_with("start") && text.ends_with("失败: end"));
         assert!(!text.contains('�'));
     }
+    #[test]
+    fn sandbox_optional_mounts_only_include_present_regular_files() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(crate::auth::pending_id().unwrap());
+        std::fs::create_dir(&root).unwrap();
+        let log = root.join("present");
+        let missing = root.join("missing");
+        std::fs::write(&log, b"ok").unwrap();
+        let profile = GreenScripts {
+            root: "/srv/sandbox".into(),
+            logs: vec![log.display().to_string(), missing.display().to_string()],
+        };
+        let (check, opts) = sandbox_options(&profile);
+        let run = || std::process::Command::new("/bin/sh").arg("-c")
+            .arg(format!("{check}printf '%s\\n' {opts}")).output().unwrap();
+        let output = run();
+        assert!(output.status.success());
+        let args = String::from_utf8(output.stdout).unwrap();
+        assert!(args.contains(":/logs/present:norbind") && !args.contains("missing"));
+        assert!(args.contains("PrivateNetwork=yes") && args.contains("DynamicUser=yes"));
+        symlink(&log, &missing).unwrap();
+        assert!(!run().status.success());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn sandboxed_scripts_run_in_sandbox_argv_does_not() {
         for language in ["python", "js", "shell"] {

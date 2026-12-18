@@ -45,6 +45,7 @@ pub struct HostConfig {
 #[serde(deny_unknown_fields)]
 pub struct GreenScripts {
     pub root: String,
+    #[serde(default)]
     pub logs: Vec<String>,
 }
 
@@ -65,13 +66,12 @@ impl GreenScripts {
         );
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
-            !self.logs.is_empty()
-                && self.logs.len() <= 32
+            self.logs.len() <= 32
                 && self
                     .logs
                     .iter()
                     .all(|p| safe(p) && names.insert(p.rsplit('/').next().unwrap())),
-            "green_scripts.logs 须为 1–32 个绝对路径，且文件名不能重复"
+            "green_scripts.logs 须为 0–32 个绝对路径，且文件名不能重复"
         );
         Ok(())
     }
@@ -190,6 +190,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_logs_optional_but_still_validated() {
+        let mut profile: GreenScripts = toml::from_str("root='/srv/sandbox'").unwrap();
+        profile.validate().unwrap();
+        profile.logs = vec!["/var/log/app".into(), "/tmp/app".into()];
+        assert!(profile.validate().is_err());
+        profile.logs = vec!["/var/log/../private".into()];
+        assert!(profile.validate().is_err());
+    }
 
     #[test]
     fn default_matches_the_three_test_aliases() {

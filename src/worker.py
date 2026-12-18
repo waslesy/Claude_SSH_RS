@@ -25,10 +25,13 @@ def verify_sandbox():
     if (os.getuid() == 0 or int(status['CapEff'], 16) != 0
             or int(status['NoNewPrivs']) != 1 or int(status['Seccomp']) != 2):
         raise RuntimeError('required identity or syscall restrictions are not effective')
-    for path in ('/', '/logs', '/run', '/dev/shm', '/sys/fs/cgroup'):
+    for path in ('/', '/run', '/dev/shm', '/sys/fs/cgroup'):
         if not os.statvfs(path).f_flag & os.ST_RDONLY:
             raise RuntimeError(f'required read-only mount not effective: {path}')
-    for path in Path('/logs').iterdir():
+    logs = Path('/logs')
+    if logs.is_symlink() or (logs.exists() and not os.statvfs(logs).f_flag & os.ST_RDONLY):
+        raise RuntimeError('invalid log mount')
+    for path in logs.iterdir() if logs.exists() else ():
         if not path.is_file() or not os.statvfs(path).f_flag & os.ST_RDONLY:
             raise RuntimeError('log is not a read-only file mount')
     with open('/proc/self/net/dev') as net:
