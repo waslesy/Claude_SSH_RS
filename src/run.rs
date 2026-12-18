@@ -358,8 +358,11 @@ pub async fn execute(
         }
         let _ = child.start_kill();
     }
-    out.truncated |= progress::fold(out.retained.memory(), &mut out.data, PREVIEW);
-    err.truncated |= progress::fold(err.retained.memory(), &mut err.data, PREVIEW);
+    for stream in [&mut out, &mut err] {
+        if !stream.truncated {
+            stream.truncated = progress::fold(stream.retained.memory(), &mut stream.data, PREVIEW);
+        }
+    }
     response["host"] = json!(host);
     response["stdout"] = json!(out.text());
     response["stderr"] = json!(err.text());
@@ -451,33 +454,46 @@ struct Preview {
 }
 impl Preview {
     fn preview(&mut self, s: &[u8]) {
-        let n = s.len().min(PREVIEW - self.data.len());
-        self.data.extend_from_slice(&s[..n]);
-        self.truncated |= n != s.len();
+        if self.data.len() + s.len() <= PREVIEW {
+            self.data.extend_from_slice(s);
+            return;
+        }
+        self.truncated = true;
+        let half = PREVIEW / 2;
+        if self.data.len() < half {
+            self.data.extend_from_slice(&s[..half - self.data.len()]);
+        }
+        if s.len() >= half {
+            self.data.truncate(half);
+            self.data.extend_from_slice(&s[s.len() - half..]);
+        } else {
+            let drop = self.data.len() + s.len() - PREVIEW;
+            self.data.drain(half..half + drop);
+            self.data.extend_from_slice(s);
+        }
     }
     fn push(&mut self, s: &[u8]) {
         self.preview(s);
         self.retained.push(s);
     }
     fn text(&self) -> String {
-        // Decode once, then drop an incomplete trailing sequence only when truncated.
-        let end = if self.truncated {
-            let mut rest = self.data.as_slice();
-            while let Err(e) = std::str::from_utf8(rest) {
-                if let Some(n) = e.error_len() {
-                    rest = &rest[e.valid_up_to() + n..];
-                } else {
-                    return String::from_utf8_lossy(
-                        &self.data[..self.data.len() - rest.len() + e.valid_up_to()],
-                    )
-                    .into_owned();
-                }
-            }
-            self.data.len()
-        } else {
-            self.data.len()
-        };
-        String::from_utf8_lossy(&self.data[..end]).into_owned()
+        if !self.truncated || self.data.len() < PREVIEW {
+            return String::from_utf8_lossy(&self.data).into_owned();
+        }
+        const GAP: &str = "\n...\n";
+        let head = &self.data[..(PREVIEW - GAP.len()) / 2];
+        let mut tail = &self.data[head.len() + GAP.len()..];
+        let mut rest = head;
+        while let Err(err) = std::str::from_utf8(rest) {
+            rest = &rest[err.valid_up_to()..];
+            let Some(n) = err.error_len() else { break };
+            rest = &rest[n..];
+        }
+        let end = if std::str::from_utf8(rest).is_ok() { head.len() } else { head.len() - rest.len() };
+        while matches!(tail.first(), Some(0x80..=0xbf)) {
+            tail = &tail[1..];
+        }
+        format!("{}{GAP}{}", String::from_utf8_lossy(&head[..end]), String::from_utf8_lossy(tail))
     }
 }
 async fn drain(mut r: impl AsyncRead + Unpin) -> io::Result<Preview> {
@@ -504,7 +520,8 @@ mod tests {
         p.push(&vec![b'a'; PREVIEW - 4]);
         p.push("中".as_bytes());
         assert!(p.truncated);
-        assert_eq!(p.text().len(), PREVIEW - 1);
+        assert_eq!(p.text().len(), PREVIEW);
+        assert!(p.text().starts_with('中') && p.text().ends_with('中'));
         assert!(!p.text().contains('\u{fffd}'));
     }
     #[tokio::test]
@@ -513,7 +530,22 @@ mod tests {
         let mut pipe = input.as_slice();
         let diag = drain(&mut pipe).await.unwrap();
         assert!(pipe.is_empty() && diag.truncated && diag.retained.memory().is_empty());
-        assert_eq!(diag.text(), "z".repeat(PREVIEW));
+        assert_eq!(diag.text(), format!("{}\n...\n{}", "z".repeat(3069), "z".repeat(3070)));
+    }
+    #[test]
+    fn tail_survives_spool_limit_and_split_utf8() {
+        let mut p = Preview::default();
+        p.push(b"start");
+        for _ in 0..1024 {
+            p.push("中".repeat(1400).as_bytes());
+        }
+        for byte in "失败: end".as_bytes() {
+            p.push(&[*byte]);
+        }
+        let text = p.text();
+        assert!(p.retained.missing && text.len() <= PREVIEW);
+        assert!(text.starts_with("start") && text.ends_with("失败: end"));
+        assert!(!text.contains('�'));
     }
     #[test]
     fn sandboxed_scripts_run_in_sandbox_argv_does_not() {
