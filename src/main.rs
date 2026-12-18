@@ -9,6 +9,7 @@ mod output;
 mod pool;
 mod reader;
 mod run;
+mod service;
 mod ssh;
 mod transfer;
 

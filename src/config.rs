@@ -28,6 +28,8 @@ pub struct HostConfig {
     pub alias: String,
     pub ssh: Option<SshConfig>,
     #[serde(default)]
+    pub diagnostic_services: Vec<String>,
+    #[serde(default)]
     pub editable_files: Vec<String>,
     #[serde(default)]
     pub public_read_roots: Vec<String>,
@@ -116,6 +118,7 @@ impl Default for Config {
                 .map(|alias| HostConfig {
                     alias: (*alias).to_owned(),
                     ssh: None,
+                    diagnostic_services: Vec::new(),
                     editable_files: Vec::new(),
                     public_read_roots: Vec::new(),
                     run_enabled: false,
@@ -155,6 +158,7 @@ impl Config {
                 profile.validate()?;
             }
             anyhow::ensure!(host.public_read_roots.len() <= 32 && host.public_read_roots.iter().all(|path| path.starts_with('/') && path.len() <= 4096 && path[1..].split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.chars().any(char::is_control))), "public_read_roots 必须为规范绝对目录，最多 32 项");
+            anyhow::ensure!(host.diagnostic_services.iter().all(|unit| crate::service::valid(unit)), "diagnostic_services 需要精确的 .service 名称");
             let alias = &host.alias;
             anyhow::ensure!(
                 !alias.is_empty()
