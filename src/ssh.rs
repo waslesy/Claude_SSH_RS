@@ -22,7 +22,21 @@ try:
         sys.exit(44)
     with os.fdopen(fd, 'rb') as f:
         f.seek(int(sys.argv[2]))
-        sys.stdout.buffer.write(f.read(int(sys.argv[3])+1))
+        if sys.argv[5] == '1':
+            import hashlib
+            before = os.fstat(fd)
+            data = f.read(1048577)
+            after = os.fstat(fd)
+            if (before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size
+                    or not os.path.samestat(after, os.stat(path))):
+                sys.exit(46)
+            if len(data) <= 1048576:
+                sys.stdout.buffer.write(b'1' + hashlib.sha256(data).digest())
+            else:
+                sys.stdout.buffer.write(b'0')
+            sys.stdout.buffer.write(data[:int(sys.argv[3])+1])
+        else:
+            sys.stdout.buffer.write(f.read(int(sys.argv[3])+1))
 except FileNotFoundError:
     sys.exit(40)
 except PermissionError:
@@ -79,7 +93,8 @@ pub async fn read(
     limit: usize,
     deadline: tokio::time::Instant,
     public: bool,
-) -> Result<(String, bool), String> {
+    digest: bool,
+) -> Result<(String, bool, Option<String>), String> {
     if !path.starts_with('/') || path.len() > 4096 || path.contains('\0') {
         return Err("需要有效的远端绝对路径".into());
     }
@@ -89,7 +104,8 @@ pub async fn read(
     if limit == 0 || limit > LIMIT || offset > i64::MAX as u64 {
         return Err("无效的字节范围".into());
     }
-    let mut bytes = if !public && matches!(
+    let mut sha = None;
+    let mut bytes = if !digest && !public && matches!(
         c.persistent_reader,
         crate::config::ReaderMode::Bool(true) | crate::config::ReaderMode::Auto
     ) {
@@ -98,24 +114,38 @@ pub async fn read(
             .await?
     } else {
         let remote = format!(
-            "/usr/bin/python3 -I -S -c {} {} {} {} {}",
+            "/usr/bin/python3 -I -S -c {} {} {} {} {} {}",
             quote(&format!("import os, stat, sys\n{}\n{READER}", include_str!("public_path.py"))),
             quote(path),
             offset,
             limit,
-            u8::from(public)
+            u8::from(public),
+            u8::from(digest)
         );
-        exchange_until(pool, alias, c, remote, None, limit + 1, deadline, false).await?
+        let cap = limit + 1 + if digest { 33 } else { 0 };
+        let mut data = exchange_until(pool, alias, c, remote, None, cap, deadline, false).await?;
+        if digest {
+            let header = match data.first() {
+                Some(b'1') if data.len() >= 33 => {
+                    sha = Some(data_encoding::HEXLOWER.encode(&data[1..33]));
+                    33
+                }
+                Some(b'0') => 1,
+                _ => return Err("完整摘要响应无效".into()),
+            };
+            data.drain(..header);
+        }
+        data
     };
     let truncated = bytes.len() > limit;
     bytes.truncate(limit);
     match String::from_utf8(bytes) {
-        Ok(text) => Ok((text, truncated)),
+        Ok(text) => Ok((text, truncated, sha)),
         Err(e) if truncated && e.utf8_error().error_len().is_none() => {
             let end = e.utf8_error().valid_up_to();
             let mut bytes = e.into_bytes();
             bytes.truncate(end);
-            Ok((String::from_utf8(bytes).unwrap(), true))
+            Ok((String::from_utf8(bytes).unwrap(), true, sha))
         }
         Err(_) => Err("文件不是有效的 UTF-8 文本".into()),
     }

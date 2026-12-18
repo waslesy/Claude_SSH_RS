@@ -251,7 +251,8 @@ impl ClaudeSsh {
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<ReadBudget>())
             .unwrap_or(&fallback);
-        let (text, truncated) = tokio::select! {
+        let want_digest = offset == 0 && entry.editable_files.contains(&target);
+        let (text, truncated, remote_sha) = tokio::select! {
             biased;
             _ = budget.cancelled.cancelled() => return Err("SSH 读取已取消".into()),
             _ = tokio::time::sleep_until(budget.deadline) => return Err("SSH 读取超时 (10s)".into()),
@@ -263,15 +264,17 @@ impl ClaudeSsh {
                 if gated && self.red_grant(&session, &host).is_err() {
                     return Err("red_window_required".into());
                 }
-                crate::ssh::read(&self.pool, &host, cfg, &target, offset, limit, budget.deadline, public).await
+                crate::ssh::read(&self.pool, &host, cfg, &target, offset, limit, budget.deadline, public, want_digest).await
             } => result?,
         };
         if truncated && text.is_empty() {
             return Err("limit 太小，无法容纳一个 UTF-8 字符".into());
         }
         use sha2::{Digest, Sha256};
-        let sha256 = (offset == 0 && !truncated)
-            .then(|| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())));
+        let sha256 = remote_sha.or_else(|| {
+            (offset == 0 && !truncated)
+                .then(|| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
+        });
         let mut body = json!({
             "host": host,
             "state": "ok",
