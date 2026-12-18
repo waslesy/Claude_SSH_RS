@@ -28,6 +28,7 @@ pub struct SessionKey(pub String);
 #[derive(Clone)]
 pub struct ClaudeSsh {
     tool_router: ToolRouter<Self>,
+    jobs: crate::jobs::Jobs,
     stdio: bool,
     config: Arc<Config>,
     read_slots: Arc<tokio::sync::Semaphore>,
@@ -47,6 +48,9 @@ enum Action {
     Read,
     Edit,
     Diagnose,
+    Start,
+    Status,
+    Cancel,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -56,6 +60,10 @@ struct RunCall {
     #[serde(default)]
     #[schemars(description = "exec（默认）执行命令；read 读文件或续读输出；edit 精确替换。")]
     action: Action,
+    #[schemars(
+        description = "start/status/cancel 必需：先选唯一任务 ID，1–64 位字母数字或 ._-。同会话同主机查询，终态保留 10 分钟，网关重启失效。"
+    )]
+    job_id: Option<String>,
     #[schemars(description = "diagnose：仅限 diagnostic_services 已授权的完整 .service 名称。")]
     service: Option<String>,
     #[schemars(description = "exec：字面量参数向量，程序名放第一个元素。")]
@@ -111,9 +119,12 @@ pub struct HostsRequest {
 }
 
 fn public_tree(host: &HostConfig, path: &str) -> bool {
-    host.public_read_roots
-        .iter()
-        .any(|root| path == root || path.strip_prefix(root).is_some_and(|tail| tail.starts_with('/')))
+    host.public_read_roots.iter().any(|root| {
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|tail| tail.starts_with('/'))
+    })
 }
 
 /// Names that never read as ordinary: secrets first, convenience second.
@@ -140,7 +151,12 @@ impl ClaudeSsh {
             .hosts
             .iter()
             .find(|h| h.alias == alias)
-            .ok_or_else(|| format!("未知主机别名 {alias}；可用别名：{}", self.config.aliases().join("、")))
+            .ok_or_else(|| {
+                format!(
+                    "未知主机别名 {alias}；可用别名：{}",
+                    self.config.aliases().join("、")
+                )
+            })
     }
 
     fn red_grant(&self, session: &str, host: &str) -> Result<(&crate::auth::Auth, String), String> {
@@ -308,7 +324,10 @@ impl ClaudeSsh {
         }
         let old = q.old.as_deref().ok_or("action=edit 需要 old")?;
         let new = q.new.as_deref().ok_or("action=edit 需要 new")?;
-        let sha256 = q.sha256.as_deref().ok_or("action=edit 需要读取时拿到的 sha256")?;
+        let sha256 = q
+            .sha256
+            .as_deref()
+            .ok_or("action=edit 需要读取时拿到的 sha256")?;
         let _permit = self.read_slots.try_acquire().map_err(|_| "繁忙，未执行")?;
         let mut result = crate::ssh::edit(
             &self.pool,
@@ -329,7 +348,11 @@ impl ClaudeSsh {
             q.host,
             path,
             result["line"].as_u64().unwrap_or_default(),
-            if result["changed"] == true { "已写入" } else { "无变化" }
+            if result["changed"] == true {
+                "已写入"
+            } else {
+                "无变化"
+            }
         ));
         Ok(Json(result))
     }
@@ -351,6 +374,7 @@ impl ClaudeSsh {
     ) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            jobs: Default::default(),
             stdio,
             config,
             read_slots,
@@ -364,7 +388,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机上工作。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
+        description = "在目标主机上工作。长任务用 start + job_id，随后同 ID status 查询或 cancel 请求取消；结果不明请勿自动重跑。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,
@@ -375,6 +399,87 @@ impl ClaudeSsh {
         let session = self.session(&extensions);
         if q.service.is_some() && !matches!(q.action, Action::Diagnose) {
             return Err("service 仅用于 diagnose".into());
+        }
+        if matches!(q.action, Action::Start | Action::Status | Action::Cancel) {
+            if session.is_empty() {
+                return Err("client_identity_required".into());
+            }
+            let id = q
+                .job_id
+                .as_deref()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+                .ok_or("invalid_job_id")?;
+            if q.path.is_some()
+                || q.output_id.is_some()
+                || q.old.is_some()
+                || q.new.is_some()
+                || q.sha256.is_some()
+                || q.limit.is_some()
+                || q.stream.is_some()
+                || q.offset.is_some()
+            {
+                return Err("任务参数冲突".into());
+            }
+            let red = self.red_grant(&session, &q.host).is_ok();
+            if !matches!(q.action, Action::Start) {
+                if q.argv.is_some()
+                    || q.language.is_some()
+                    || q.source.is_some()
+                    || q.cwd.is_some()
+                    || q.timeout_ms.is_some()
+                {
+                    return Err("status/cancel 仅接受 host 和 job_id".into());
+                }
+                return self
+                    .jobs
+                    .query(
+                        &session,
+                        &q.host,
+                        id,
+                        matches!(q.action, Action::Cancel),
+                        red,
+                    )
+                    .map(Json);
+            }
+            let host = self.host(&q.host)?;
+            if !host.run_enabled || host.ssh.is_none() {
+                return Err("run_disabled".into());
+            }
+            if q.argv.is_some() && !red {
+                return Err("red_window_required".into());
+            }
+            if q.argv.is_none() && host.green_scripts.is_none() {
+                return Err("read_only_runtime_unavailable".into());
+            }
+            let owner = self.clone();
+            let name = q.host.clone();
+            let key = id.to_owned();
+            let session_copy = session.clone();
+            return self
+                .jobs
+                .start(
+                    &session,
+                    &name,
+                    &key,
+                    q.argv.is_some(),
+                    move |token| async move {
+                        let mut value = owner.exec(q, session_copy, token).await?.0;
+                        // The original authorization duration is stale by query time.
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove("red");
+                        }
+                        Ok(value)
+                    },
+                )
+                .map(Json);
+        }
+        if q.job_id.is_some() {
+            return Err("job_id 仅用于 start/status/cancel".into());
         }
         match q.action {
             Action::Diagnose => {
@@ -389,8 +494,9 @@ impl ClaudeSsh {
                     _ = cancelled.cancelled() => return Err("cancelled".into()),
                     reply = crate::ssh::exchange(&self.pool,&q.host,cfg,crate::service::command(&unit),None,16384) => reply?,
                 };
-                crate::service::parse(&unit,&data).map(Json)
+                crate::service::parse(&unit, &data).map(Json)
             }
+            Action::Start | Action::Status | Action::Cancel => unreachable!(),
             Action::Exec => self.exec(q, session, cancelled).await,
             Action::Read => self.read(q, session, extensions, cancelled).await,
             Action::Edit => self.edit(q, session).await,
@@ -427,7 +533,10 @@ impl ClaudeSsh {
         extensions: rmcp::model::Extensions,
     ) -> Result<Json<Value>, String> {
         let session = self.session(&extensions);
-        let auth = self.auth.as_deref().ok_or("尚未配置红窗；先在配置里加入 [auth]")?;
+        let auth = self
+            .auth
+            .as_deref()
+            .ok_or("尚未配置红窗；先在配置里加入 [auth]")?;
         if session.is_empty() {
             return Err(
                 "client_identity_required：该传输没有可用的逻辑会话。HTTP 客户端需配置 \
@@ -462,7 +571,9 @@ impl ClaudeSsh {
             })));
         }
         let host = q.host.ok_or("verify 需要 host")?;
-        let summary = q.summary.ok_or("verify 需要 summary：一句话说明动作与回退")?;
+        let summary = q
+            .summary
+            .ok_or("verify 需要 summary：一句话说明动作与回退")?;
         if !self
             .config
             .hosts
@@ -623,17 +734,25 @@ mod tests {
     async fn lists_every_configured_alias_without_connecting() {
         let result = hosts(json!({})).await.unwrap();
         let entries = result["hosts"].as_array().unwrap();
-        let names: Vec<_> = entries.iter().map(|e| e["host"].as_str().unwrap()).collect();
-        assert_eq!(names, ["alpha", "beta", "gamma"]);
-        assert!(entries
+        let names: Vec<_> = entries
             .iter()
-            .all(|e| e["connected"] == false && e["red"] == 0));
+            .map(|e| e["host"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha", "beta", "gamma"]);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e["connected"] == false && e["red"] == 0)
+        );
         assert_eq!(result["hud"], "3 台主机 · 0 已连接");
     }
 
     #[tokio::test]
     async fn known_alias_requires_ssh_for_live_sampling() {
-        assert_eq!(hosts(json!({"host":"beta"})).await.unwrap_err(), "未配置 SSH");
+        assert_eq!(
+            hosts(json!({"host":"beta"})).await.unwrap_err(),
+            "未配置 SSH"
+        );
     }
 
     #[tokio::test]
@@ -644,7 +763,12 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_removed_sample_parameter() {
-        assert!(hosts(json!({"sample":true})).await.unwrap_err().contains("sample"));
+        assert!(
+            hosts(json!({"sample":true}))
+                .await
+                .unwrap_err()
+                .contains("sample")
+        );
     }
 
     #[test]
@@ -685,15 +809,19 @@ mod tests {
         let mut config = Config::default();
         let host = &mut config.hosts[0];
         host.public_read_roots = vec!["/srv/app".into()];
-        host.ssh = Some(serde_json::from_value(json!({
-            "address": "127.0.0.1", "port": 22, "user": "fixture",
-            "identity_file": "/dev/null", "known_hosts_file": "/dev/null"
-        })).unwrap());
+        host.ssh = Some(
+            serde_json::from_value(json!({
+                "address": "127.0.0.1", "port": 22, "user": "fixture",
+                "identity_file": "/dev/null", "known_hosts_file": "/dev/null"
+            }))
+            .unwrap(),
+        );
         let path = "/srv/app/credentials.json";
         assert!(public_tree(host, path));
         let request = serde_json::from_value(json!({
             "action": "read", "host": host.alias, "path": path
-        })).unwrap();
+        }))
+        .unwrap();
         let config = Arc::new(config);
         let server = ClaudeSsh::new(
             config.clone(),

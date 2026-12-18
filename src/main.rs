@@ -4,6 +4,7 @@ mod auth;
 mod classify;
 mod config;
 mod hud;
+mod jobs;
 mod mcp;
 mod output;
 mod pool;
