@@ -29,7 +29,6 @@ use tokio::time::timeout;
 
 const BLOCK: usize = 65536;
 const BATCH: usize = 64 * BLOCK;
-const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
 const PENDING: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(3600);
 const LIFETIME: Duration = Duration::from_secs(86400);
@@ -112,7 +111,7 @@ impl Transfers {
         if q.local_path.is_some() {
             return Err("本机保存不走链接兑换；去掉 local_path 或改用本机保存参数".into());
         }
-        let ssh = self.allowed_path(&q.host, &q.path, q.direction)?.clone();
+        let ssh = self.target(&q.host, &q.path)?.clone();
         let key = pending_id()?;
         let mut pw = [0; 16];
         getrandom::fill(&mut pw).map_err(|_| "无法生成传输密码")?;
@@ -144,12 +143,7 @@ impl Transfers {
             json!({"state":"pending","url":format!("{}/file/{key}/", self.auth.origin()),"password":password,"request_ttl_seconds":600}),
         )
     }
-    fn allowed_path(
-        &self,
-        host: &str,
-        path: &str,
-        direction: Direction,
-    ) -> Result<&SshConfig, String> {
+    fn target(&self, host: &str, path: &str) -> Result<&SshConfig, String> {
         if !path.starts_with('/')
             || path.len() > 4096
             || path.chars().any(char::is_control)
@@ -165,16 +159,7 @@ impl Transfers {
             .iter()
             .find(|h| h.alias == host)
             .ok_or("未知主机别名")?;
-        let ssh = h.ssh.as_ref().ok_or("未配置 SSH")?;
-        let allowed = if direction == Direction::Upload {
-            &h.upload_files
-        } else {
-            &h.download_files
-        };
-        if !allowed.iter().any(|allowed| allowed == path) {
-            return Err("该路径未获配置的传输许可".into());
-        }
-        Ok(ssh)
+        h.ssh.as_ref().ok_or_else(|| "未配置 SSH".into())
     }
 
     pub async fn save_local(&self, q: Request) -> Result<Value, String> {
@@ -182,7 +167,7 @@ impl Transfers {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let local = q.local_path.as_ref().ok_or("本机保存需要 local_path")?;
         let code = q.code.as_deref().ok_or("本机保存需要用户提供的 TOTP 码")?;
-        let cfg = self.allowed_path(&q.host, &q.path, Direction::Download)?;
+        let cfg = self.target(&q.host, &q.path)?;
         let parent = local
             .parent()
             .filter(|_| local.is_absolute() && local.file_name().is_some())
@@ -613,11 +598,9 @@ async fn put(
     ) else {
         return api(S::BAD_REQUEST, json!({"error":"missing_headers"}));
     };
-    if total > MAX_UPLOAD {
-        return api(
-            S::PAYLOAD_TOO_LARGE,
-            json!({"error":"file_too_large","max_bytes":MAX_UPLOAD}),
-        );
+    // Upload offsets must round-trip through JS Number.
+    if total > (1u64 << 53) - 1 {
+        return api(S::BAD_REQUEST, json!({"error":"invalid_length"}));
     }
     if identity.len() != 64
         || !identity.bytes().all(|b| b.is_ascii_hexdigit())
@@ -651,9 +634,11 @@ async fn put(
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     g.upload.get_or_insert_with(|| (total, identity.into()));
-    // Final verification rereads up to 1 GiB. Ordinary frames retain the short budget.
+    // Final verification rereads the stage; allow ~32 MiB/s within the idle budget.
     let budget = if offset + body.len() as u64 == total {
-        Duration::from_secs(45)
+        Duration::from_secs(15 + total.div_ceil(32 << 20))
+            .max(Duration::from_secs(45))
+            .min(IDLE)
     } else {
         ssh::IO_BUDGET
     };
@@ -962,7 +947,6 @@ mod tests {
             r#"
             [[hosts]]
             alias = "offline"
-            upload_files = ["/target"]
             [hosts.ssh]
             address = "127.0.0.1"
             port = 1
@@ -971,7 +955,6 @@ mod tests {
             known_hosts_file = "/nonexistent"
             [[hosts]]
             alias = "good"
-            download_files = ["/source"]
             [hosts.ssh]
             address = "127.0.0.1"
             port = 1

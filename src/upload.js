@@ -14,9 +14,15 @@ function nextBatch(bytes, elapsed, ceiling) {
 async function fingerprint(f) {
     // Hash fixed blocks one at a time; hold only their hashes, not the entire file.
     const hashes = new Uint8Array(Math.ceil(f.size / block) * 32);
-    for (let at = 0; at < f.size; at += block) {
-        const hash = await crypto.subtle.digest('SHA-256', await f.slice(at, at + block).arrayBuffer());
-        hashes.set(new Uint8Array(hash), at / block * 32);
+    // One Blob read per 4 MiB; the fingerprint still uses 64 KiB blocks.
+    const span = 64 * block;
+    for (let at = 0; at < f.size; at += span) {
+        const bytes = new Uint8Array(await f.slice(at, at + span).arrayBuffer());
+        for (let pos = 0; pos < bytes.length; pos += block) {
+            const hash = await crypto.subtle.digest('SHA-256', bytes.subarray(pos, pos + block));
+            hashes.set(new Uint8Array(hash), (at + pos) / block * 32);
+        }
+        result.textContent = `核对文件指纹… ${at + bytes.length} / ${f.size} 字节`;
     }
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', hashes)), b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -48,7 +54,7 @@ const statusOf = () => request('offset', {cache:'no-store'});
 button.addEventListener('click', async () => {
     const f = file.files[0];
     if (!f) { result.textContent = '请先选择文件'; return; }
-    if (f.size > 1024 * 1024 * 1024) { result.textContent = '单文件上限 1 GiB'; return; }
+    if (!Number.isSafeInteger(f.size)) { result.textContent = '文件大小超出浏览器精确表示范围'; return; }
     button.disabled = true;
     try {
         result.textContent = '检查远端路径…';

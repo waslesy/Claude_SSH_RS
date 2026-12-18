@@ -171,11 +171,10 @@ fn edit(path: &str, expected: &str, old: &str, new: &str) -> Result<()> {
     fs::flock(&f, FlockOperation::NonBlockingLockExclusive)?;
     let tag = version(&f)?;
     let m = f.metadata()?;
-    if m.nlink() != 1
-        || m.mode() & 0o7000 != 0
-        || m.len() > MAX as u64
-        || fs::flistxattr_query(&f)? != 0
-    {
+    if m.len() > MAX as u64 {
+        return Err(reject(49));
+    }
+    if m.nlink() != 1 || m.mode() & 0o7000 != 0 || fs::flistxattr_query(&f)? != 0 {
         return Err(reject(44));
     }
     let mut bytes = Vec::new();

@@ -270,7 +270,8 @@ impl ClaudeSsh {
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<ReadBudget>())
             .unwrap_or(&fallback);
-        let want_digest = offset == 0 && entry.editable_files.contains(&target);
+        let want_digest = offset == 0
+            && (entry.editable_files.contains(&target) || self.red_grant(&session, &host).is_ok());
         let (text, truncated, remote_sha) = tokio::select! {
             biased;
             _ = budget.cancelled.cancelled() => return Err("SSH 读取已取消".into()),
@@ -314,12 +315,8 @@ impl ClaudeSsh {
     async fn edit(&self, q: RunCall, session: String) -> Result<Json<Value>, String> {
         let entry = self.host(&q.host)?;
         let path = q.path.as_deref().ok_or("action=edit 需要 path")?;
-        if !entry.editable_files.iter().any(|allowed| allowed == path) {
-            return Err("此路径未配置为可编辑；未执行".into());
-        }
         let cfg = entry.ssh.as_ref().ok_or("未配置 SSH")?;
-        // A write into a protected root is never a plain edit, even when allowlisted.
-        if crate::classify::protected(path) {
+        if !entry.editable_files.iter().any(|p| p == path) || crate::classify::protected(path) {
             self.red_grant(&session, &q.host)?;
         }
         let old = q.old.as_deref().ok_or("action=edit 需要 old")?;
@@ -388,7 +385,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机上工作。长任务用 start + job_id，随后同 ID status 查询或 cancel 请求取消；结果不明请勿自动重跑。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 做精确替换，路径须在 editable_files 白名单内。敏感路径读取和受保护路径编辑需要红窗。默认超时 30 秒，范围 3–300 秒。"
+        description = "在目标主机上工作。长任务用 start + job_id，随后同 ID status 查询或 cancel 请求取消；结果不明请勿自动重跑。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 精确替换（UTF-8 文件≤1 MiB，old+new 合计≤8192 字节），仅 editable_files 内普通文件免红窗；其他编辑和敏感读取需要红窗。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,
@@ -504,7 +501,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "把远端白名单文件交给用户，或在本机 stdio 模式下直接保存。HTTP 下给 host、path、direction 时返回链接与临时密码，用户在自己的设备上输入密码和当前 TOTP 兑换；stdio 仅支持 download，须给 local_path 与 code，直接写到 MCP 进程所在机器，目标文件须尚不存在。"
+        description = "按远端绝对路径上传或下载，每张票据独立验证 TOTP，不继承红窗。HTTP 下给 host、path、direction 时返回链接与临时密码，用户在自己的设备上输入密码和当前 TOTP 兑换；stdio 仅支持 download，须给 local_path 与 code，直接写到 MCP 进程所在机器，目标文件须尚不存在。"
     )]
     async fn transfer(
         &self,

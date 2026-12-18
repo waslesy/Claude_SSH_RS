@@ -24,6 +24,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostConfig {
     pub alias: String,
     pub ssh: Option<SshConfig>,
@@ -36,10 +37,6 @@ pub struct HostConfig {
     #[serde(default)]
     pub run_enabled: bool,
     pub green_scripts: Option<GreenScripts>,
-    #[serde(default)]
-    pub upload_files: Vec<String>,
-    #[serde(default)]
-    pub download_files: Vec<String>,
 }
 
 /// Target-side sandbox root and exact log files. Files appear at /logs/<basename>.
@@ -143,8 +140,6 @@ impl Default for Config {
                     public_read_roots: Vec::new(),
                     run_enabled: false,
                     green_scripts: None,
-                    upload_files: Vec::new(),
-                    download_files: Vec::new(),
                 })
                 .collect(),
         }
@@ -239,6 +234,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_transfer_lists_cannot_silently_change_policy() {
+        for key in ["upload_files", "download_files"] {
+            let config = format!("[[hosts]]\nalias='fixture'\n{key}=['/one']");
+            assert!(toml::from_str::<Config>(&config).is_err());
+        }
+    }
 
     #[test]
     fn sandbox_logs_optional_but_still_validated() {

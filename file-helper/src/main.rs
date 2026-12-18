@@ -14,7 +14,6 @@ use std::{
 };
 const BLOCK: usize = 65536;
 const BATCH: usize = 64 * BLOCK;
-const LIMIT: u64 = 1024 * 1024 * 1024;
 fn header(v: Value) -> Result<()> {
     let s = serde_json::to_vec(&v)?;
     ensure!(s.len() <= 256);
@@ -338,7 +337,7 @@ fn main() -> Result<()> {
     }
     ensure!(mode == "stream" && rest.len() == 2);
     let total = rest[1].parse::<u64>()?;
-    ensure!(total <= LIMIT);
+    ensure!(i64::try_from(total).is_ok());
     let mut buf = Vec::new();
     let mut h = [0; 12];
     loop {

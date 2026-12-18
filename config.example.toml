@@ -9,6 +9,9 @@ listen = "127.0.0.1:8810"
 
 [[hosts]]
 alias = "bench-alpha"
+# 传输按请求签发票据，页面显示主机/方向/路径，兑换需临时密码和 TOTP。请移除旧的 upload_files、download_files。
+# 普通文件若需免红窗精确编辑，可逐个列出；未填时编辑需红窗，受保护文件始终需红窗。
+# editable_files = ["/srv/work/notes.txt"]
 # 可选：仅允许 run(action="diagnose") 读取指定服务的状态和最近错误类别。
 # diagnostic_services = ["myapp.service"]
 # 仅列已审查、可向 MCP 客户端披露的源码或日志目录。默认无公开目录。
