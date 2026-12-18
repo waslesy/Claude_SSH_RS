@@ -51,7 +51,7 @@ fn file_command(cfg: &SshConfig, download: bool) -> String {
 
 const BLOCK: usize = 65536;
 const BATCH: usize = 8 * BLOCK;
-const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
+const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
 const PENDING: Duration = Duration::from_secs(600);
 const SESSION: Duration = Duration::from_secs(3600);
 #[derive(Deserialize, JsonSchema, Clone, Copy, PartialEq, Eq)]
@@ -604,9 +604,14 @@ async fn put(
     ) else {
         return api(S::BAD_REQUEST, json!({"error":"missing_headers"}));
     };
+    if total > MAX_UPLOAD {
+        return api(
+            S::PAYLOAD_TOO_LARGE,
+            json!({"error":"file_too_large","max_bytes":MAX_UPLOAD}),
+        );
+    }
     if identity.len() != 64
         || !identity.bytes().all(|b| b.is_ascii_hexdigit())
-        || total > MAX_UPLOAD
         || offset > total
         || ![BLOCK, BATCH]
             .iter()
@@ -639,7 +644,7 @@ async fn put(
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     g.upload.get_or_insert_with(|| (total, identity.into()));
-    // Final verification rereads up to 256 MiB. Ordinary frames retain the short budget.
+    // Final verification rereads up to 1 GiB. Ordinary frames retain the short budget.
     let budget = if offset + body.len() as u64 == total {
         Duration::from_secs(45)
     } else {

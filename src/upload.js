@@ -38,7 +38,7 @@ const statusOf = () => request('offset', {cache:'no-store'});
 button.addEventListener('click', async () => {
     const f = file.files[0];
     if (!f) { result.textContent = '请先选择文件'; return; }
-    if (f.size > 256 * 1024 * 1024) { result.textContent = '单文件上限 256 MiB'; return; }
+    if (f.size > 1024 * 1024 * 1024) { result.textContent = '单文件上限 1 GiB'; return; }
     button.disabled = true;
     try {
         result.textContent = '检查远端路径…';

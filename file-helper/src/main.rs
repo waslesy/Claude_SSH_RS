@@ -12,7 +12,7 @@ use std::{
 };
 const BLOCK: usize = 65536;
 const BATCH: usize = 8 * BLOCK;
-const LIMIT: u64 = 256 * 1024 * 1024;
+const LIMIT: u64 = 1024 * 1024 * 1024;
 fn header(v: Value) -> Result<()> {
     let s = serde_json::to_vec(&v)?;
     ensure!(s.len() <= 256);
