@@ -496,6 +496,7 @@ fn get_u64(headers: &HeaderMap, k: &str) -> Option<u64> {
 fn remote_error(v: Value) -> Response {
     let status = match v["error"].as_str() {
         Some("permission_denied") => S::FORBIDDEN,
+        Some("storage_full") => S::INSUFFICIENT_STORAGE,
         Some("checksum_mismatch" | "invalid_parent") => S::UNPROCESSABLE_ENTITY,
         Some(
             "offset_conflict"
@@ -616,11 +617,13 @@ async fn put(
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     g.upload.get_or_insert_with(|| (total, identity.into()));
-    let reply = timeout(
-        ssh::IO_BUDGET,
-        state.write_chunk(&t, &key, &mut g, offset, &body),
-    )
-    .await;
+    // Final verification rereads up to 256 MiB. Ordinary frames retain the short budget.
+    let budget = if offset + body.len() as u64 == total {
+        Duration::from_secs(45)
+    } else {
+        ssh::IO_BUDGET
+    };
+    let reply = timeout(budget, state.write_chunk(&t, &key, &mut g, offset, &body)).await;
     match reply {
         Ok(Ok(v)) if v.get("error").is_some() => remote_error(v),
         Ok(Ok(v)) if v["done"] == true && v["offset"] == total => {
@@ -638,6 +641,14 @@ async fn put(
         _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
     }
 }
+fn single_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let ranges =
+        http_range_header::parse_range_header_with_max_ranges(header, std::num::NonZeroUsize::MIN)
+            .ok()?;
+    let r = ranges.validate(total).ok()?.pop()?;
+    Some((*r.start(), r.end().checked_add(1)?))
+}
+
 async fn download(
     State(state): State<Arc<Transfers>>,
     Path(key): Path<String>,
@@ -668,18 +679,7 @@ async fn download(
     let mut end = total;
     let mut status = S::OK;
     if let Some(range) = range.filter(|_| valid_match) {
-        let parsed = range
-            .strip_prefix("bytes=")
-            .and_then(|x| x.split_once('-'))
-            .and_then(|(a, b)| {
-                let a = a.parse::<u64>().ok()?;
-                let b = if b.is_empty() {
-                    total
-                } else {
-                    b.parse::<u64>().ok()?.saturating_add(1).min(total)
-                };
-                (a < b).then_some((a, b))
-            });
+        let parsed = single_range(range, total);
         let Some((a, b)) = parsed else {
             return guarded(
                 (
@@ -846,6 +846,16 @@ pub fn routes(t: Arc<Transfers>) -> Router {
 mod tests {
     use super::*;
 
+    #[test]
+    fn single_range_boundaries() {
+        assert_eq!(single_range("bytes=-2", 5), Some((3, 5)));
+        assert_eq!(single_range("bytes=-100", 5), Some((0, 5)));
+        assert_eq!(single_range("bytes=1-100", 5), Some((1, 5)));
+        assert_eq!(single_range("bytes=0-", 0), None);
+        for invalid in ["bytes=-0", "bytes=5-", "bytes=0-1,3-4", "bytes=4-2"] {
+            assert_eq!(single_range(invalid, 5), None);
+        }
+    }
     #[tokio::test]
     async fn expired_uploads_release_tickets_even_when_cleanup_fails() {
         let cfg: Config = toml::from_str(

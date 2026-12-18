@@ -29,10 +29,19 @@ with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as source:
     start, end = map(int, sys.stdin.buffer.readline(64).split())
     if not 0 <= start <= end <= s.st_size:
         sys.exit(1)
+    def check_version():
+        if (version(os.fstat(source.fileno())) != tag or
+                version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != tag):
+            sys.exit(1)
+
+    check_version()
     source.seek(start)
     while start < end:
         chunk = source.read(min(65536, end - start))
-        if not chunk or version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != tag:
+        if not chunk:
             sys.exit(1)
+        check_version()
         out.write(chunk)
         start += len(chunk)
+    out.flush()
+    check_version()

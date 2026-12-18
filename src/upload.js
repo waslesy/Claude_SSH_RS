@@ -16,7 +16,8 @@ const messages = {
     destination_directory: '目标是目录，请指定完整文件名',
     invalid_parent: '父目录不存在或路径不可用', permission_denied: '目标目录权限不足',
     expired: '票据已失效或网关已重启，请重新申请', busy: '传输繁忙，请稍后查询状态',
-    different_file: '该票据已绑定其他文件', checksum_mismatch: '远端校验失败，未发布',
+    different_file: '该票据已绑定其他文件', checksum_mismatch: '远端校验失败，未发布。已清除错误暂存，请重新选择原文件重传',
+    storage_full: '远端磁盘空间或配额不足，释放空间后查询进度',
     origin: '请求来源不匹配', stage_missing: '暂存文件已丢失', invalid_receipt: '远端回执不一致',
 };
 async function request(url, options) {
@@ -45,6 +46,7 @@ button.addEventListener('click', async () => {
         result.textContent = '核对文件指纹…';
         const identity = await fingerprint(f);
         let checks = 0;
+        let firstStatus = true;
         for (;;) {
             const {offset, done} = state;
             if (!Number.isSafeInteger(offset) || offset < 0 || offset > f.size ||
@@ -55,9 +57,12 @@ button.addEventListener('click', async () => {
                     state.algorithm !== 'sha256-of-sha256-64k') throw new Error(messages.invalid_receipt);
                 result.textContent = `远端已校验并提交 ${offset} 字节`; return;
             }
-            if (offset === f.size && state.identity !== undefined) {
-                result.textContent = '已收齐但未确认发布，请核对远端状态'; return;
+            if (offset === f.size && state.identity !== undefined && state.persisted === offset) {
+                if (!firstStatus || !confirm('已收齐，远端尚未发布。重新校验暂存内容并尝试发布？不会覆盖已有文件。')) {
+                    result.textContent = '已收齐但未确认发布，请再次点击上传核对状态'; return;
+                }
             }
+            firstStatus = false;
             result.textContent = `${offset} / ${f.size} 字节`;
             const next = Math.min(offset + 8 * block, f.size);
             try {

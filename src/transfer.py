@@ -1,5 +1,5 @@
 # Fixed chunk transport; arguments are passed as literal data by the gateway.
-import signal, struct, hashlib, fcntl, json, os, stat, sys
+import errno, signal, struct, hashlib, fcntl, json, os, stat, sys
 
 path, ticket, mode, *args = sys.argv[1:]
 name = os.path.basename(path)
@@ -10,8 +10,10 @@ def open_parent():
     for component in path.split('/')[1:-1]:
         if component in ('', '.', '..'):
             sys.exit(1)
-        child = os.open(component, flags_dir, dir_fd=parent)
-        os.close(parent)
+        try:
+            child = os.open(component, flags_dir, dir_fd=parent)
+        finally:
+            os.close(parent)
         parent = child
     return parent
 
@@ -58,16 +60,23 @@ def emit(**kw):
     sys.stdout.buffer.write(reply)
     sys.stdout.buffer.flush()
 
+def sync_parent():
+    directory = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
 def preflight():
     try:
         target = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         if not os.access('.', os.W_OK | os.X_OK, dir_fd=parent, effective_ids=True):
-            raise PermissionError()
+            raise PermissionError(errno.EACCES, 'permission denied')
         return
     if stat.S_ISDIR(target.st_mode):
-        raise IsADirectoryError()
-    raise FileExistsError()
+        raise IsADirectoryError(errno.EISDIR, 'directory')
+    raise FileExistsError(errno.EEXIST, 'exists')
 
 def fingerprint(f):
     digest = hashlib.sha256()
@@ -79,6 +88,7 @@ def fingerprint(f):
 def request(op, offset=0, data=b''):
     global parent
     parent = None
+    linked = False
     try:
         parent = open_parent()
         if op == 'clean':
@@ -138,26 +148,41 @@ def request(op, offset=0, data=b''):
                     os.fsync(fd)
                     at = offset + len(data)
                     if at == total:
-                        if regular(fd).st_size != total or fingerprint(f) != identity.lower():
-                            emit(error='checksum_mismatch')
+                        before = regular(fd)
+                        digest = fingerprint(f)
+                        after = regular(fd)
+                        if (before.st_size != total or before.st_ctime_ns != after.st_ctime_ns or
+                                after.st_nlink != 1 or not os.path.samestat(after, os.stat(
+                                    part, dir_fd=parent, follow_symlinks=False))):
+                            raise ValueError('stage changed')
+                        if digest != identity.lower():
+                            # No publication. Discard only this ticket's bad stage under lock.
+                            remove(part)
+                            emit(error='checksum_mismatch', offset=0, persisted=0)
                             sys.exit(0)
                         os.link(part, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                        linked = True
+                        sync_parent()
                         # Record this ticket's successful link before dropping the staging name.
                         os.close(os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags,
                                          0o600, dir_fd=parent))
+                        sync_parent()
                         remove(part)
                     emit(offset=at, persisted=at, done=at == total)
-    except IsADirectoryError:
-        emit(error='destination_directory')
-    except (FileNotFoundError, NotADirectoryError):
-        emit(error='invalid_parent' if parent is None else 'stage_missing')
-    except PermissionError:
-        emit(error='permission_denied')
-    except BlockingIOError:
-        emit(error='busy')
-    except FileExistsError:
-        emit(error='destination_exists')
-    except (OSError, ValueError):
+    except OSError as e:
+        if linked:
+            # Link succeeded; never report failure to publish or blindly retry.
+            emit(error='unknown_check_offset')
+        else:
+            codes = {errno.EISDIR: 'destination_directory', errno.EEXIST: 'destination_exists',
+                     errno.EACCES: 'permission_denied', errno.EPERM: 'permission_denied',
+                     errno.EROFS: 'permission_denied', errno.EAGAIN: 'busy',
+                     errno.ENOSPC: 'storage_full', errno.EDQUOT: 'storage_full'}
+            if e.errno in (errno.ENOENT, errno.ENOTDIR):
+                emit(error='invalid_parent' if parent is None else 'stage_missing')
+            else:
+                emit(error=codes.get(e.errno, 'remote_file_error'))
+    except ValueError:
         emit(error='remote_file_error')
     finally:
         if parent is not None:

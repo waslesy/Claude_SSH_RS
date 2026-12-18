@@ -32,6 +32,7 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+http-range-header = "1.1.0"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
