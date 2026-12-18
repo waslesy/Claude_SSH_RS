@@ -11,33 +11,65 @@ async function fingerprint(f) {
     }
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', hashes)), b => b.toString(16).padStart(2, '0')).join('');
 }
+const messages = {
+    destination_exists: '目标已存在，不会覆盖。请换用不存在的文件路径',
+    destination_directory: '目标是目录，请指定完整文件名',
+    invalid_parent: '父目录不存在或路径不可用', permission_denied: '目标目录权限不足',
+    expired: '票据已失效或网关已重启，请重新申请', busy: '传输繁忙，请稍后查询状态',
+    different_file: '该票据已绑定其他文件', checksum_mismatch: '远端校验失败，未发布',
+    origin: '请求来源不匹配', stage_missing: '暂存文件已丢失', invalid_receipt: '远端回执不一致',
+};
+async function request(url, options) {
+    let r, v;
+    try {
+        r = await fetch(url, options);
+        v = await r.json();
+    } catch {
+        throw new Error('网关未返回有效回执', {cause: 'unknown'});
+    }
+    if (!r.ok) {
+        const uncertain = v.error === 'unknown_check_offset' || v.error === 'offset_conflict';
+        throw new Error(messages[v.error] || v.error || `HTTP ${r.status}`, {cause: uncertain ? 'unknown' : 'stop'});
+    }
+    return v;
+}
+const statusOf = () => request('offset', {cache:'no-store'});
 button.addEventListener('click', async () => {
     const f = file.files[0];
     if (!f) { result.textContent = '请先选择文件'; return; }
     if (f.size > 256 * 1024 * 1024) { result.textContent = '单文件上限 256 MiB'; return; }
     button.disabled = true;
     try {
+        result.textContent = '检查远端路径…';
+        let state = await statusOf();
         result.textContent = '核对文件指纹…';
         const identity = await fingerprint(f);
-        const r = await fetch('offset', {cache:'no-store'});
-        if (!r.ok) throw new Error('未取得远端偏移');
-        let {offset, done, identity: committedIdentity} = await r.json();
-        if (done) {
-            if (committedIdentity !== identity) {
-                result.textContent = '该票据已提交其他文件';
-                return;
+        let checks = 0;
+        for (;;) {
+            const {offset, done} = state;
+            if (!Number.isSafeInteger(offset) || offset < 0 || offset > f.size ||
+                (state.total !== undefined && state.total !== f.size)) throw new Error('远端长度不匹配');
+            if (state.identity !== undefined && state.identity !== identity) throw new Error(messages.different_file);
+            if (done === true) {
+                if (offset !== f.size || state.total !== f.size || state.identity !== identity ||
+                    state.algorithm !== 'sha256-of-sha256-64k') throw new Error(messages.invalid_receipt);
+                result.textContent = `远端已校验并提交 ${offset} 字节`; return;
             }
-            result.textContent = '远端已确认提交'; return;
-        }
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset > f.size) throw new Error('偏移不匹配');
-        while (!done) {
+            if (offset === f.size && state.identity !== undefined) {
+                result.textContent = '已收齐但未确认发布，请核对远端状态'; return;
+            }
+            result.textContent = `${offset} / ${f.size} 字节`;
             const next = Math.min(offset + block, f.size);
-            const reply = await fetch('data', {method:'PUT', headers:{'Upload-Offset': String(offset), 'Upload-Length': String(f.size), 'Upload-Identity': identity}, body: f.slice(offset, next)});
-            const v = await reply.json();
-            if (!reply.ok || v.offset !== next || (next === f.size && v.done !== true)) throw new Error(v.error || '提交未确认');
-            offset = next; done = v.done === true;
-            result.textContent = done ? '远端已确认提交' : `${offset} / ${f.size} 字节`;
+            try {
+                state = await request('data', {method:'PUT', headers:{'Upload-Offset': String(offset), 'Upload-Length': String(f.size), 'Upload-Identity': identity}, body: f.slice(offset, next)});
+                if (state.offset !== next || state.done !== (next === f.size)) throw new Error(messages.invalid_receipt);
+            } catch (error) {
+                if (error.cause !== 'unknown' || checks >= 2) throw error;
+                await new Promise(resolve => setTimeout(resolve, 300 * ++checks));
+                state = await statusOf();
+                if (!state.done && state.offset <= offset) throw new Error('进度未确认，已停止，未自动重发');
+            }
         }
-    } catch (e) { result.textContent = `上传未确认：${e.message}。检查状态后可继续。`; }
+    } catch (e) { result.textContent = `上传未确认：${e.message}`; }
     finally { button.disabled = false; }
 });

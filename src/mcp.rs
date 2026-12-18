@@ -375,7 +375,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "把远端白名单文件交给用户，或在本机 stdio 模式下直接保存。给 host、path、direction 时返回链接与临时密码，用户在自己的设备上输入密码和当前 TOTP 兑换；额外给 local_path 与 code（仅 stdio）则直接写到 MCP 进程所在机器，目标文件须尚不存在。"
+        description = "把远端白名单文件交给用户，或在本机 stdio 模式下直接保存。HTTP 下给 host、path、direction 时返回链接与临时密码，用户在自己的设备上输入密码和当前 TOTP 兑换；stdio 仅支持 download，须给 local_path 与 code，直接写到 MCP 进程所在机器，目标文件须尚不存在。"
     )]
     async fn transfer(
         &self,
@@ -383,11 +383,11 @@ impl ClaudeSsh {
         cancelled: tokio_util::sync::CancellationToken,
     ) -> Result<Json<Value>, String> {
         let transfers = self.transfers.as_ref().ok_or("未配置传输授权")?;
-        if q.local_path.is_none() {
+        if !self.stdio {
             return transfers.issue(q).map(Json);
         }
-        if !self.stdio {
-            return Err("本机保存仅在本机 stdio 模式可用；远端部署请只给 host/path/direction 取链接".into());
+        if q.local_path.is_none() || q.direction != crate::transfer::Direction::Download {
+            return Err("stdio 不提供网页链接，仅支持 download + local_path + code".into());
         }
         tokio::select! { biased;
             _ = cancelled.cancelled() => Err("传输已取消".into()),

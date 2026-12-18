@@ -220,7 +220,9 @@ impl Transfers {
         let (op, input) = match request {
             Chunk::Status => ("status".into(), None),
             Chunk::Clean => ("clean".into(), None),
-            Chunk::Put(offset, total, bytes) => (format!("put {offset} {total}"), Some(bytes)),
+            Chunk::Put(offset, total, identity, bytes) => {
+                (format!("put {identity} {offset} {total}"), Some(bytes))
+            }
         };
         let cmd = format!(
             "/usr/bin/python3 -I -c {} {} {} {op}",
@@ -292,7 +294,7 @@ impl Transfers {
 enum Chunk<'a> {
     Status,
     Clean,
-    Put(u64, u64, &'a [u8]),
+    Put(u64, u64, &'a str, &'a [u8]),
 }
 fn cookie_ok(headers: &HeaderMap, g: &Grant) -> bool {
     g.deadline > Instant::now()
@@ -429,6 +431,30 @@ async fn redeem(
 fn get_u64(headers: &HeaderMap, k: &str) -> Option<u64> {
     headers.get(k)?.to_str().ok()?.parse().ok()
 }
+fn remote_error(v: Value) -> Response {
+    let status = match v["error"].as_str() {
+        Some("permission_denied") => S::FORBIDDEN,
+        Some("checksum_mismatch" | "invalid_parent") => S::UNPROCESSABLE_ENTITY,
+        Some(
+            "offset_conflict"
+            | "destination_exists"
+            | "destination_directory"
+            | "stage_missing"
+            | "busy",
+        ) => S::CONFLICT,
+        _ => return api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
+    };
+    api(status, v)
+}
+
+fn published(total: u64, identity: &str) -> Response {
+    api(
+        S::OK,
+        json!({"done":true,"offset":total,"total":total,"identity":identity,
+        "algorithm":"sha256-of-sha256-64k"}),
+    )
+}
+
 async fn info(
     State(state): State<Arc<Transfers>>,
     Path(key): Path<String>,
@@ -441,26 +467,40 @@ async fn info(
     if !cookie_ok(&headers, &g) || t.dir != Direction::Upload {
         return api(S::NOT_FOUND, json!({"error":"expired"}));
     }
-    let Some((total, identity)) = &g.upload else {
-        return api(S::OK, json!({"offset":0}));
-    };
-    if g.completion != Completion::Pending {
-        return api(S::OK, json!({"done":true,"identity":identity}));
+    let upload = g.upload.as_ref();
+    if let Some((total, identity)) = upload
+        && g.completion != Completion::Pending
+    {
+        return published(*total, identity);
     }
     let Ok(_slot) = state.slots.try_acquire() else {
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     match state.remote(&t, &key, Chunk::Status).await {
-        Ok(v)
-            if v["done"] == true
-                && (v.get("offset").is_none() || v["offset"].as_u64() == Some(*total)) =>
-        {
-            let response = api(S::OK, json!({"done":true,"identity":identity}));
-            state.confirm(&t, &key, &mut g).await;
-            response
+        Ok(v) if v.get("error").is_some() => remote_error(v),
+        Ok(v) if v["done"] == true => {
+            if let Some((total, identity)) = upload
+                && (v.get("offset").is_none() || v["offset"] == *total)
+            {
+                let response = published(*total, identity);
+                state.confirm(&t, &key, &mut g).await;
+                return response;
+            }
+            api(S::BAD_GATEWAY, json!({"error":"invalid_receipt"}))
         }
-        Ok(v) if v.get("done").is_none() && v["offset"].is_u64() => api(S::OK, v),
-        _ => api(S::BAD_GATEWAY, json!({"error":"unknown"})),
+        Ok(mut v)
+            if v.get("done").is_none()
+                && v["offset"]
+                    .as_u64()
+                    .is_some_and(|n| n <= upload.map_or(0, |u| u.0)) =>
+        {
+            if let Some((total, identity)) = upload {
+                v["total"] = json!(total);
+                v["identity"] = json!(identity);
+            }
+            api(S::OK, v)
+        }
+        _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
     }
 }
 async fn put(
@@ -506,28 +546,27 @@ async fn put(
         return api(S::CONFLICT, json!({"error":"offset_conflict","offset":0}));
     }
     if g.completion != Completion::Pending {
-        return api(S::OK, json!({"done":true,"offset":total}));
+        return published(total, identity);
     }
     let Ok(_slot) = state.slots.try_acquire() else {
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     g.upload.get_or_insert_with(|| (total, identity.into()));
     match state
-        .remote(&t, &key, Chunk::Put(offset, total, &body))
+        .remote(&t, &key, Chunk::Put(offset, total, identity, &body))
         .await
     {
-        Ok(v) if v["done"] == true => {
+        Ok(v) if v.get("error").is_some() => remote_error(v),
+        Ok(v) if v["done"] == true && v["offset"] == total => {
             state.confirm(&t, &key, &mut g).await;
-            api(S::OK, v)
+            published(total, identity)
         }
-        Ok(v) if v.get("error").is_none() && v["offset"].is_u64() => api(S::OK, v),
         Ok(v)
-            if matches!(
-                v["error"].as_str(),
-                Some("offset_conflict" | "destination_exists")
-            ) =>
+            if v["done"] == false
+                && v["offset"] == offset + body.len() as u64
+                && offset + (body.len() as u64) < total =>
         {
-            api(S::CONFLICT, v)
+            api(S::OK, v)
         }
         _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
     }

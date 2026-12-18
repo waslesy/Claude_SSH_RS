@@ -1,17 +1,20 @@
 # Fixed chunk transport; arguments are passed as literal data by the gateway.
-import fcntl, json, os, stat, sys
+import hashlib, fcntl, json, os, stat, sys
 
 path, ticket, mode, *args = sys.argv[1:]
 name = os.path.basename(path)
 # Pin each directory before resolving its child; reject symlinks throughout.
 flags_dir = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
-parent = os.open('/', flags_dir)
-for component in path.split('/')[1:-1]:
-    if component in ('', '.', '..'):
-        sys.exit(1)
-    child = os.open(component, flags_dir, dir_fd=parent)
-    os.close(parent)
-    parent = child
+def open_parent():
+    parent = os.open('/', flags_dir)
+    for component in path.split('/')[1:-1]:
+        if component in ('', '.', '..'):
+            sys.exit(1)
+        child = os.open(component, flags_dir, dir_fd=parent)
+        os.close(parent)
+        parent = child
+    return parent
+
 part = '.claude-ssh-' + ticket + '.part'
 receipt = part + '.done'
 flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
@@ -49,9 +52,30 @@ def remove(entry):
 def emit(**kw):
     print(json.dumps(kw))
 
+def preflight():
+    try:
+        target = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        if not os.access('.', os.W_OK | os.X_OK, dir_fd=parent, effective_ids=True):
+            raise PermissionError()
+        return
+    if stat.S_ISDIR(target.st_mode):
+        raise IsADirectoryError()
+    raise FileExistsError()
+
+def fingerprint(f):
+    digest = hashlib.sha256()
+    f.seek(0)
+    while block := f.read(65536):
+        digest.update(hashlib.sha256(block).digest())
+    return digest.hexdigest()
+
+parent = None
 try:
+    parent = open_parent()
     if mode == 'put':
-        offset, total = map(int, args)
+        identity, start, length = args
+        offset, total = int(start), int(length)
         data = sys.stdin.buffer.read(65537)
         if not 0 <= offset <= total or len(data) != min(65536, total-offset):
             raise ValueError('incomplete or invalid chunk')
@@ -73,15 +97,19 @@ try:
                 if published(staged):
                     emit(offset=staged.st_size, done=True)
                 else:
+                    preflight()
                     emit(offset=staged.st_size)
         except FileNotFoundError:
             # Publication can finish between the receipt lookup and opening the stage.
             if has_receipt():
                 emit(done=True)
             else:
+                preflight()
                 emit(offset=0)
     elif mode == 'put':
-        fd = os.open(part, os.O_WRONLY | flags | (os.O_CREAT if offset == 0 else 0), 0o600, dir_fd=parent)
+        if offset == 0:
+            preflight()
+        fd = os.open(part, os.O_RDWR | flags | (os.O_CREAT if offset == 0 else 0), 0o600, dir_fd=parent)
         with os.fdopen(fd, 'r+b', buffering=0) as f:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             s = regular(fd)
@@ -94,6 +122,9 @@ try:
             elif s.st_size != offset:
                 emit(error='offset_conflict', offset=s.st_size)
             else:
+                if s.st_nlink != 1:
+                    raise ValueError("unexpected stage links")
+                preflight()
                 f.seek(offset)
                 view = memoryview(data)
                 while view:
@@ -105,15 +136,27 @@ try:
                 os.fsync(fd)
                 at = offset + len(data)
                 if at == total:
+                    if regular(fd).st_size != total or fingerprint(f) != identity.lower():
+                        emit(error='checksum_mismatch')
+                        sys.exit(0)
                     os.link(part, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
                     # Record this ticket's successful link before dropping the staging name.
                     os.close(os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags,
                                      0o600, dir_fd=parent))
                     remove(part)
                 emit(offset=at, done=at == total)
+except IsADirectoryError:
+    emit(error='destination_directory')
+except (FileNotFoundError, NotADirectoryError):
+    emit(error='invalid_parent' if parent is None else 'stage_missing')
+except PermissionError:
+    emit(error='permission_denied')
+except BlockingIOError:
+    emit(error='busy')
 except FileExistsError:
     emit(error='destination_exists')
 except (OSError, ValueError):
     emit(error='remote_file_error')
 finally:
-    os.close(parent)
+    if parent is not None:
+        os.close(parent)
