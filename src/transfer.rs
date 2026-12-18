@@ -441,19 +441,35 @@ async fn view(
             "<p>中断后在同一个浏览器重新选择原文件，可继续上传。</p><input id='file' type=file><button id='send'>开始或继续</button><p id='result'></p><script src='../upload.js' defer></script>"
         }
     } else if g.cookie.is_none() && g.failures < 5 {
-        "<form method=post><p><label>临时密码 <input name=password type=password required></label></p><p><label>六位动态码 <input name=code inputmode=numeric maxlength=6 pattern='[0-9]{6}' autocomplete=one-time-code required></label></p><button>确认传输</button></form>"
+        // Native form POSTs send Origin: null under no-referrer. Send only the
+        // origin (never the ticket path); keep the exact server-side check.
+        concat!(
+            "<form method=post autocomplete=off>",
+            "<p><label>临时密码（明文显示）<br>",
+            "<input name=ticket_key type=text inputmode=text size=24 placeholder='粘贴临时密码' ",
+            "autocomplete=off autocapitalize=none autocorrect=off spellcheck=false enterkeyhint=next required></label></p>",
+            "<p><label>六位动态码<br><input name=code type=text inputmode=numeric maxlength=6 ",
+            "pattern='[0-9]{6}' autocomplete=one-time-code enterkeyhint=go required></label></p>",
+            "<button>确认传输</button></form>"
+        )
     } else {
         return page(S::NOT_FOUND, "链接已兑换或失效");
     };
-    page(
+    let mut response = page(
         S::OK,
         &format!(
             "{head}{body}<p>兑换后请使用同一浏览器。传输空闲 1 小时或兑换满 24 小时后，需重新申请链接。</p>"
         ),
-    )
+    );
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("strict-origin"),
+    );
+    response
 }
 #[derive(Deserialize)]
 struct Redeem {
+    #[serde(alias = "ticket_key")]
     password: String,
     code: String,
 }
