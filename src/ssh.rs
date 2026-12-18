@@ -49,6 +49,11 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 pub fn validate(c: &SshConfig) -> anyhow::Result<()> {
+    if let Some(helper) = &c.file_helper {
+        anyhow::ensure!(helper.path.starts_with('/') && helper.path[1..].split('/').all(|s| !matches!(s, "" | "." | "..") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            && helper.sha256.len() == 64 && helper.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "file_helper 需要可信绝对路径和 SHA-256");
+    }
     anyhow::ensure!(
         c.port != 0
             && !c.user.is_empty()

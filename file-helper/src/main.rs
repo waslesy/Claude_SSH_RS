@@ -1,4 +1,4 @@
-//! Linux candidate, not installed or selected by the gateway. No network or shell.
+//! Linux file helper, opt-in per SSH host. No network or shell.
 use anyhow::{Result, bail, ensure};
 use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -250,10 +250,13 @@ fn apply(path: &str, ticket: &str, mode: &str, frame: Option<Frame<'_>>) -> Resu
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [path] = args.as_slice() {
+    let args = args
+        .strip_prefix(&[String::from("--protocol-v1")])
+        .unwrap_or(&args);
+    if let [path] = args {
         return Target::open(path)?.download();
     }
-    let [path, ticket, mode, rest @ ..] = args.as_slice() else {
+    let [path, ticket, mode, rest @ ..] = args else {
         bail!("arguments")
     };
     ensure!(

@@ -95,11 +95,19 @@ pub enum ReaderMode {
 pub struct SshConfig {
     #[serde(default)]
     pub persistent_reader: ReaderMode,
+    pub file_helper: Option<FileHelper>,
     pub address: std::net::IpAddr,
     pub port: u16,
     pub user: String,
     pub identity_file: PathBuf,
     pub known_hosts_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileHelper {
+    pub path: String,
+    pub sha256: String,
 }
 
 fn default_listen() -> String {

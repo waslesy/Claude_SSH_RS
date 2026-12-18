@@ -36,3 +36,7 @@ alias = "bench-gamma"
 # known_hosts_file = "/absolute/path/verified-known-hosts"
 
 # In the desired [hosts.ssh] table: persistent_reader = "auto"
+
+# Option inside [hosts.ssh] only. Requires an operator-installed trusted Linux binary,
+# /proc, sha256sum and openat2. Omit this setting for legacy Python file transfer.
+# file_helper = { path = "/usr/local/libexec/claude-file-helper", sha256 = "<64 hex digits>" }
