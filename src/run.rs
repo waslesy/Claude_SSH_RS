@@ -263,18 +263,6 @@ pub async fn execute(
         );
         (check, program)
     } else {
-        #[cfg(feature = "legacy-python")]
-        {
-            (
-                String::new(),
-                format!(
-                    "{}{}",
-                    ssh::legacy_worker(),
-                    if sandbox.is_some() { " sandbox" } else { "" }
-                ),
-            )
-        }
-        #[cfg(not(feature = "legacy-python"))]
         return Ok(blocked(host, "runtime_unavailable"));
     };
     let (check, program) = worker;

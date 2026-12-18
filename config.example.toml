@@ -42,9 +42,7 @@ alias = "bench-gamma"
 
 # In the desired [hosts.ssh] table: persistent_reader = "auto"
 
-# Option inside [hosts.ssh] only. Requires an operator-installed trusted Linux binary,
-# /proc, sha256sum and openat2. Omit this setting for legacy Python file transfer.
-# Also switches read, reader and edit. Upgrade helper and SHA-256 together.
-# worker=true requires this trusted path inside any configured RootDirectory too.
-# Required on every SSH host for --no-default-features; see validation notes.
+# 每个 [hosts.ssh] 必填。安装可信 Linux 原生程序，固定路径和 SHA-256，worker=true。
+# 需要 /proc、sha256sum 和 openat2；启用沙箱时隔离根内同一路径也要放相同程序。
+# 未配置不会回退到 Python；先准备各主机与配置，再切换网关。
 # file_helper = { worker = true, path = "/usr/local/libexec/claude-file-helper", sha256 = "<64 hex digits>" }

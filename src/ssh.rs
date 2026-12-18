@@ -8,14 +8,6 @@ use tokio::{
 
 pub(crate) const IO_BUDGET: Duration = Duration::from_secs(10);
 const LIMIT: usize = 12 * 1024;
-#[cfg(feature = "legacy-python")]
-#[path = "../compat/legacy.rs"]
-mod legacy;
-#[cfg(feature = "legacy-python")]
-pub(crate) fn legacy_worker() -> String {
-    legacy::program("worker")
-}
-
 pub(crate) fn helper(c: &SshConfig, op: &str) -> String {
     // Pin the descriptor before hashing. Never replay failed native operations.
     if let Some(cmd) = native(c) {
@@ -25,9 +17,6 @@ pub(crate) fn helper(c: &SshConfig, op: &str) -> String {
             format!("{cmd} {op}")
         };
     }
-    #[cfg(feature = "legacy-python")]
-    return legacy::program(op);
-    #[cfg(not(feature = "legacy-python"))]
     String::from("exit 126;")
 }
 fn native(cfg: &SshConfig) -> Option<String> {
@@ -44,7 +33,6 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 pub fn validate(c: &SshConfig) -> anyhow::Result<()> {
-    #[cfg(not(feature = "legacy-python"))]
     anyhow::ensure!(
         c.file_helper.as_ref().is_some_and(|h| h.worker),
         "纯原生构建需要每台 SSH 主机配置 file_helper 和 worker=true"
