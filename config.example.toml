@@ -39,4 +39,7 @@ alias = "bench-gamma"
 
 # Option inside [hosts.ssh] only. Requires an operator-installed trusted Linux binary,
 # /proc, sha256sum and openat2. Omit this setting for legacy Python file transfer.
-# file_helper = { path = "/usr/local/libexec/claude-file-helper", sha256 = "<64 hex digits>" }
+# Also switches read, reader and edit. Upgrade helper and SHA-256 together.
+# worker=true requires this trusted path inside any configured RootDirectory too.
+# Required on every SSH host for --no-default-features; see validation notes.
+# file_helper = { worker = true, path = "/usr/local/libexec/claude-file-helper", sha256 = "<64 hex digits>" }

@@ -1,4 +1,6 @@
 //! Linux file helper, opt-in per SSH host. No network or shell.
+mod access;
+mod worker;
 use anyhow::{Result, bail, ensure};
 use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -253,6 +255,15 @@ fn main() -> Result<()> {
     let args = args
         .strip_prefix(&[String::from("--protocol-v1")])
         .unwrap_or(&args);
+    if args.first().is_some_and(|s| s == "worker") {
+        return worker::run(args);
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("read" | "reader" | "edit")
+    ) {
+        access::run(args)
+    }
     if let [path] = args {
         return Target::open(path)?.download();
     }

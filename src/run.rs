@@ -64,7 +64,9 @@ fn valid_argv(argv: &[String]) -> bool {
         && argv.len() <= 64
         && !argv[0].is_empty()
         && !argv[0].starts_with('-')
-        && argv.iter().all(|arg| !arg.contains('\0') && arg.len() <= 4096)
+        && argv
+            .iter()
+            .all(|arg| !arg.contains('\0') && arg.len() <= 4096)
 }
 
 impl RunRequest {
@@ -150,10 +152,7 @@ fn one_line(host: &str, v: &Value, start: Instant) -> String {
             "{host} · 信号 {} · {elapsed}ms",
             v["signal"].as_u64().unwrap_or_default()
         ),
-        state => format!(
-            "{host} · {state} · {}",
-            v["reason"].as_str().unwrap_or("-")
-        ),
+        state => format!("{host} · {state} · {}", v["reason"].as_str().unwrap_or("-")),
     }
 }
 
@@ -241,10 +240,43 @@ pub async fn execute(
         || (String::new(), format!("--uid={}", config.user)),
         sandbox_options,
     );
+    let worker = if let Some(h) = config.file_helper.as_ref().filter(|h| h.worker) {
+        // Installed at the same trusted absolute path inside RootDirectory.
+        let path = if let Some(profile) = sandbox {
+            format!("{}{}", profile.root, h.path)
+        } else {
+            h.path.clone()
+        };
+        let hash = h.sha256.to_ascii_lowercase();
+        let check = format!(
+            r#"digest=$(/usr/bin/sha256sum {}) || exit 126; test "${{digest%% *}}" = {} || exit 126; "#,
+            ssh::quote(&path),
+            hash
+        );
+        let program = format!(
+            "{} --protocol-v1 worker {hash} {}",
+            ssh::quote(&h.path),
+            if sandbox.is_some() { "sandbox" } else { "argv" }
+        );
+        (check, program)
+    } else {
+        #[cfg(feature = "legacy-python")]
+        {
+            (
+                String::new(),
+                format!(
+                    "{}{}",
+                    ssh::legacy_worker(),
+                    if sandbox.is_some() { " sandbox" } else { "" }
+                ),
+            )
+        }
+        #[cfg(not(feature = "legacy-python"))]
+        return Ok(blocked(host, "runtime_unavailable"));
+    };
+    let (check, program) = worker;
     let cmd = format!(
-        "{preflight}LC_ALL=C exec /usr/bin/systemd-run --no-ask-password --quiet --wait --pipe --collect --unit=claude-ssh-task.service --service-type=exec --expand-environment=no {isolation} --property=CPUQuota=100% --property=MemoryMax=256M --property=MemorySwapMax=0 --property=OOMPolicy=stop --property=ExitType=main --property=KillMode=control-group --property=TimeoutStartSec=2s --property=RuntimeMaxSec={runtime_ms}ms --property=TimeoutStopSec=500ms /usr/bin/python3 -I -c {}{}",
-        ssh::quote(include_str!("worker.py")),
-        if sandbox.is_some() { " sandbox" } else { "" }
+        "{preflight}{check}LC_ALL=C exec /usr/bin/systemd-run --no-ask-password --quiet --wait --pipe --collect --unit=claude-ssh-task.service --service-type=exec --expand-environment=no {isolation} --property=CPUQuota=100% --property=MemoryMax=256M --property=MemorySwapMax=0 --property=OOMPolicy=stop --property=ExitType=main --property=KillMode=control-group --property=TimeoutStartSec=2s --property=RuntimeMaxSec={runtime_ms}ms --property=TimeoutStopSec=500ms {program}"
     );
     if cancelled.is_cancelled() {
         return Ok(blocked(host, "cancelled"));
@@ -377,7 +409,12 @@ pub async fn execute(
         ];
         response["stdout_partial"] = json!(missing[0]);
         response["stderr_partial"] = json!(missing[1]);
-        match cache.insert(out.retained, err.retained, missing, (!task.sandboxed).then(|| host.clone())) {
+        match cache.insert(
+            out.retained,
+            err.retained,
+            missing,
+            (!task.sandboxed).then(|| host.clone()),
+        ) {
             Ok(id) => response["output_id"] = json!(id),
             Err(_) => response["output_cache_unavailable"] = json!(true),
         }
@@ -493,11 +530,19 @@ impl Preview {
             let Some(n) = err.error_len() else { break };
             rest = &rest[n..];
         }
-        let end = if std::str::from_utf8(rest).is_ok() { head.len() } else { head.len() - rest.len() };
+        let end = if std::str::from_utf8(rest).is_ok() {
+            head.len()
+        } else {
+            head.len() - rest.len()
+        };
         while matches!(tail.first(), Some(0x80..=0xbf)) {
             tail = &tail[1..];
         }
-        format!("{}{GAP}{}", String::from_utf8_lossy(&head[..end]), String::from_utf8_lossy(tail))
+        format!(
+            "{}{GAP}{}",
+            String::from_utf8_lossy(&head[..end]),
+            String::from_utf8_lossy(tail)
+        )
     }
 }
 async fn drain(mut r: impl AsyncRead + Unpin) -> io::Result<Preview> {
@@ -534,7 +579,10 @@ mod tests {
         let mut pipe = input.as_slice();
         let diag = drain(&mut pipe).await.unwrap();
         assert!(pipe.is_empty() && diag.truncated && diag.retained.memory().is_empty());
-        assert_eq!(diag.text(), format!("{}\n...\n{}", "z".repeat(3069), "z".repeat(3070)));
+        assert_eq!(
+            diag.text(),
+            format!("{}\n...\n{}", "z".repeat(3069), "z".repeat(3070))
+        );
     }
     #[test]
     fn tail_survives_spool_limit_and_split_utf8() {
@@ -564,8 +612,13 @@ mod tests {
             logs: vec![log.display().to_string(), missing.display().to_string()],
         };
         let (check, opts) = sandbox_options(&profile);
-        let run = || std::process::Command::new("/bin/sh").arg("-c")
-            .arg(format!("{check}printf '%s\\n' {opts}")).output().unwrap();
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("{check}printf '%s\\n' {opts}"))
+                .output()
+                .unwrap()
+        };
         let output = run();
         assert!(output.status.success());
         let args = String::from_utf8(output.stdout).unwrap();
@@ -595,17 +648,21 @@ mod tests {
         .unwrap();
         assert!(!argv_task.sandboxed);
         // confirm_yellow no longer exists in the schema.
-        assert!(serde_json::from_value::<RunRequest>(
-            json!({"host":"fixture","confirm_yellow":true,"argv":["id"]})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<RunRequest>(
+                json!({"host":"fixture","confirm_yellow":true,"argv":["id"]})
+            )
+            .is_err()
+        );
         let long = "x".repeat(MAX_SOURCE + 1);
-        assert!(serde_json::from_value::<RunRequest>(json!({
-            "host":"local", "language":"python", "source":long
-        }))
-        .unwrap()
-        .prepare(Instant::now())
-        .is_err());
+        assert!(
+            serde_json::from_value::<RunRequest>(json!({
+                "host":"local", "language":"python", "source":long
+            }))
+            .unwrap()
+            .prepare(Instant::now())
+            .is_err()
+        );
     }
 
     #[test]

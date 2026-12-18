@@ -106,6 +106,8 @@ pub struct SshConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileHelper {
+    #[serde(default)]
+    pub worker: bool,
     pub path: String,
     pub sha256: String,
 }

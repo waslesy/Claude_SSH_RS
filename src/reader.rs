@@ -73,11 +73,8 @@ impl Readers {
     }
 }
 fn start(socket: &Path, c: &SshConfig) -> Result<Child, String> {
-    let cmd = format!(
-        "exec /usr/bin/python3 -I -S -u -c {} {}",
-        ssh::quote(include_str!("reader.py")),
-        idle::REMOTE_IDLE_SECS
-    );
+    let program = ssh::helper(c, "reader");
+    let cmd = format!("{program} {}", idle::REMOTE_IDLE_SECS);
     ssh::channel(socket, c, &cmd)
         .stdin(Stdio::piped())
         .stderr(Stdio::null())

@@ -27,28 +27,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::timeout;
 
-// Pin the descriptor before hashing. Never replay a failed native operation via Python.
-fn file_command(cfg: &SshConfig, download: bool) -> String {
-    if let Some(helper) = &cfg.file_helper {
-        return format!(
-            r#"exec 3<{} || exit 126; digest=$(/usr/bin/sha256sum /proc/self/fd/3) || exit 126; test "${{digest%% *}}" = {} || exit 126; exec /proc/self/fd/3 --protocol-v1"#,
-            ssh::quote(&helper.path),
-            ssh::quote(&helper.sha256.to_ascii_lowercase())
-        );
-    }
-    if download {
-        format!(
-            "/usr/bin/python3 -I -S -c {}",
-            ssh::quote(include_str!("download.py"))
-        )
-    } else {
-        format!(
-            "/usr/bin/python3 -I -c {}",
-            ssh::quote(include_str!("transfer.py"))
-        )
-    }
-}
-
 const BLOCK: usize = 65536;
 const BATCH: usize = 8 * BLOCK;
 const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
@@ -283,7 +261,7 @@ impl Transfers {
                     .map_err(std::io::Error::other)?;
                 let cmd = format!(
                     "{} {} {} stream {} {}",
-                    file_command(&t.ssh, false),
+                    ssh::helper(&t.ssh, "upload"),
                     ssh::quote(&t.path),
                     ssh::quote(key),
                     ssh::quote(identity),
@@ -316,7 +294,7 @@ impl Transfers {
         };
         let cmd = format!(
             "{} {} {} {op}",
-            file_command(&t.ssh, false),
+            ssh::helper(&t.ssh, "upload"),
             ssh::quote(&t.path),
             ssh::quote(key)
         );
@@ -808,7 +786,7 @@ impl Source {
             .socket(host, cfg, deadline)
             .await
             .map_err(std::io::Error::other)?;
-        let command = format!("{} {}", file_command(cfg, true), ssh::quote(path));
+        let command = format!("{} {}", ssh::helper(cfg, "download"), ssh::quote(path));
         let mut child = ssh::channel(socket, cfg, &command)
             .stdin(Stdio::piped())
             .stderr(Stdio::null())
@@ -910,7 +888,7 @@ mod tests {
         ))
         .unwrap();
         for download in [true, false] {
-            let command = file_command(&cfg, download);
+            let command = ssh::helper(&cfg, if download { "download" } else { "upload" });
             assert!(!command.contains("python"));
             let status = std::process::Command::new("/bin/sh")
                 .args(["-c", &command])

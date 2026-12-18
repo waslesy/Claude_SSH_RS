@@ -8,51 +8,59 @@ use tokio::{
 
 pub(crate) const IO_BUDGET: Duration = Duration::from_secs(10);
 const LIMIT: usize = 12 * 1024;
-const READER: &str = r#"import os, stat, sys
-try:
-    path = sys.argv[1]
-    if sys.argv[4] == "1":
-        fd = public_open(path)
-    else:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            sys.exit(44)
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        sys.exit(44)
-    with os.fdopen(fd, 'rb') as f:
-        f.seek(int(sys.argv[2]))
-        if sys.argv[5] == '1':
-            import hashlib
-            before = os.fstat(fd)
-            data = f.read(1048577)
-            after = os.fstat(fd)
-            if (before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size
-                    or not os.path.samestat(after, os.stat(path))):
-                sys.exit(46)
-            if len(data) <= 1048576:
-                sys.stdout.buffer.write(b'1' + hashlib.sha256(data).digest())
-            else:
-                sys.stdout.buffer.write(b'0')
-            sys.stdout.buffer.write(data[:int(sys.argv[3])+1])
-        else:
-            sys.stdout.buffer.write(f.read(int(sys.argv[3])+1))
-except FileNotFoundError:
-    sys.exit(40)
-except PermissionError:
-    sys.exit(41)
-except OSError:
-    sys.exit(42)
-"#;
+#[cfg(feature = "legacy-python")]
+#[path = "../compat/legacy.rs"]
+mod legacy;
+#[cfg(feature = "legacy-python")]
+pub(crate) fn legacy_worker() -> String {
+    legacy::program("worker")
+}
+
+pub(crate) fn helper(c: &SshConfig, op: &str) -> String {
+    // Pin the descriptor before hashing. Never replay failed native operations.
+    if let Some(cmd) = native(c) {
+        return if matches!(op, "upload" | "download") {
+            cmd
+        } else {
+            format!("{cmd} {op}")
+        };
+    }
+    #[cfg(feature = "legacy-python")]
+    return legacy::program(op);
+    #[cfg(not(feature = "legacy-python"))]
+    String::from("exit 126;")
+}
+fn native(cfg: &SshConfig) -> Option<String> {
+    cfg.file_helper.as_ref().map(|helper| {
+        format!(
+            r#"exec 3<{} || exit 126; digest=$(/usr/bin/sha256sum /proc/self/fd/3) || exit 126; test "${{digest%% *}}" = {} || exit 126; exec /proc/self/fd/3 --protocol-v1"#,
+            quote(&helper.path),
+            quote(&helper.sha256.to_ascii_lowercase())
+        )
+    })
+}
 pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 pub fn validate(c: &SshConfig) -> anyhow::Result<()> {
+    #[cfg(not(feature = "legacy-python"))]
+    anyhow::ensure!(
+        c.file_helper.as_ref().is_some_and(|h| h.worker),
+        "纯原生构建需要每台 SSH 主机配置 file_helper 和 worker=true"
+    );
     if let Some(helper) = &c.file_helper {
-        anyhow::ensure!(helper.path.starts_with('/') && helper.path[1..].split('/').all(|s| !matches!(s, "" | "." | "..") && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
-            && helper.sha256.len() == 64 && helper.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-            "file_helper 需要可信绝对路径和 SHA-256");
+        anyhow::ensure!(
+            helper.path.starts_with('/')
+                && helper.path[1..]
+                    .split('/')
+                    .all(|s| !matches!(s, "" | "." | "..")
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+                && helper.sha256.len() == 64
+                && helper.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+            "file_helper 需要可信绝对路径和 SHA-256"
+        );
     }
     anyhow::ensure!(
         c.port != 0
@@ -110,17 +118,19 @@ pub async fn read(
         return Err("无效的字节范围".into());
     }
     let mut sha = None;
-    let mut bytes = if !digest && !public && matches!(
-        c.persistent_reader,
-        crate::config::ReaderMode::Bool(true) | crate::config::ReaderMode::Auto
-    ) {
+    let mut bytes = if !digest
+        && !public
+        && matches!(
+            c.persistent_reader,
+            crate::config::ReaderMode::Bool(true) | crate::config::ReaderMode::Auto
+        ) {
         pool.readers(alias)?
             .read(pool, alias, c, path, offset, limit, deadline)
             .await?
     } else {
+        let program = helper(c, "read");
         let remote = format!(
-            "/usr/bin/python3 -I -S -c {} {} {} {} {} {}",
-            quote(&format!("import os, stat, sys\n{}\n{READER}", include_str!("public_path.py"))),
+            "{program} {} {} {} {} {}",
             quote(path),
             offset,
             limit,
@@ -247,7 +257,8 @@ async fn exchange_until(
             Some(47) => "旧片段不唯一或未命中，未修改",
             Some(45) => "远端搜索目录不存在",
             Some(44) => "只支持读取普通文件",
-            Some(127) => "远端缺少 /usr/bin/python3",
+            Some(126) => "远端辅助程序无法执行或摘要不符",
+            Some(127) => "远端缺少所需程序",
             Some(255)
                 if stderr.contains("Host key verification failed")
                     || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") =>
@@ -349,9 +360,9 @@ pub async fn edit(
     {
         return Err("无效编辑请求".into());
     }
+    let program = helper(c, "edit");
     let cmd = format!(
-        "/usr/bin/python3 -I -c {} {} {} {} {}",
-        quote(include_str!("edit.py")),
+        "{program} {} {} {} {}",
         quote(path),
         quote(digest),
         quote(old),
