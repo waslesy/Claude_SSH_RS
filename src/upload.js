@@ -2,6 +2,15 @@ const file = document.getElementById('file');
 const button = document.getElementById('send');
 const result = document.getElementById('result');
 const block = 65536;
+// Hash boundaries never depend on the transport batch. Target one second per ACK.
+function initialBatch(bytes) {
+    return block * (bytes <= 8 * 1024 ** 2 ? 8 : bytes <= 64 * 1024 ** 2 ? 16 : 32);
+}
+function nextBatch(bytes, elapsed, ceiling) {
+    const estimate = bytes * 1000 / Math.max(elapsed, 1);
+    const aligned = Math.round((bytes + estimate) / (2 * block)) * block;
+    return Math.min(ceiling, Math.max(4 * block, aligned));
+}
 async function fingerprint(f) {
     // Hash fixed blocks one at a time; hold only their hashes, not the entire file.
     const hashes = new Uint8Array(Math.ceil(f.size / block) * 32);
@@ -24,10 +33,11 @@ async function request(url, options) {
     let r, v;
     try {
         r = await fetch(url, options);
-        v = await r.json();
+        if (r.status !== 413) v = await r.json();
     } catch {
         throw new Error('网关未返回有效回执', {cause: 'unknown'});
     }
+    if (r.status === 413) throw new Error('请求正文超出限制', {cause:'too_large'});
     if (!r.ok) {
         const uncertain = v.error === 'unknown_check_offset' || v.error === 'offset_conflict';
         throw new Error(messages[v.error] || v.error || `HTTP ${r.status}`, {cause: uncertain ? 'unknown' : 'stop'});
@@ -46,6 +56,8 @@ button.addEventListener('click', async () => {
         result.textContent = '核对文件指纹…';
         const identity = await fingerprint(f);
         let checks = 0;
+        let ceiling = 64 * block;
+        let batch = initialBatch(f.size);
         let firstStatus = true;
         for (;;) {
             const {offset, done} = state;
@@ -64,14 +76,26 @@ button.addEventListener('click', async () => {
             }
             firstStatus = false;
             result.textContent = `${offset} / ${f.size} 字节`;
-            const next = Math.min(offset + 8 * block, f.size);
+            const next = Math.min(offset + batch, f.size);
             try {
+                const start = performance.now();
                 state = await request('data', {method:'PUT', headers:{'Upload-Offset': String(offset), 'Upload-Length': String(f.size), 'Upload-Identity': identity}, body: f.slice(offset, next)});
-                if (state.offset !== next || state.done !== (next === f.size)) throw new Error(messages.invalid_receipt);
+                if (state.offset !== next || state.persisted !== next || state.done !== (next === f.size)) throw new Error(messages.invalid_receipt);
+                if (!state.done) batch = nextBatch(next - offset, performance.now() - start, ceiling);
             } catch (error) {
+                // A proxy can reject a large body before the gateway sees it.
+                // Query first; never replay a possibly published final frame.
+                if (error.cause === 'too_large' && next - offset > 4 * block) {
+                    ceiling = Math.max(4 * block, Math.floor((next - offset) / (2 * block)) * block);
+                    batch = ceiling;
+                    state = await statusOf();
+                    if (state.offset < offset) throw new Error(messages.invalid_receipt);
+                    continue;
+                }
                 if (error.cause !== 'unknown' || checks >= 2) throw error;
                 await new Promise(resolve => setTimeout(resolve, 300 * ++checks));
                 state = await statusOf();
+                batch = 4 * block;
                 if (!state.done && state.offset <= offset) throw new Error('进度未确认，已停止，未自动重发');
             }
         }

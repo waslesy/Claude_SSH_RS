@@ -200,7 +200,8 @@ if mode == 'stream':
             sys.exit(1)
         offset, size = struct.unpack('!QI', header)
         if not (offset <= total <= 1024 * 1024**2 and
-                size in (min(65536, total-offset), min(524288, total-offset))):
+                size <= min(4194304,total-offset) and
+                (size == total-offset or size == 65536 or (size >= 262144 and size % 65536 == 0))):
             sys.exit(1)
         data = sys.stdin.buffer.read(size)
         if len(data) != size:

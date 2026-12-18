@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 const BLOCK: usize = 65536;
-const BATCH: usize = 8 * BLOCK;
+const BATCH: usize = 64 * BLOCK;
 const LIMIT: u64 = 1024 * 1024 * 1024;
 fn header(v: Value) -> Result<()> {
     let s = serde_json::to_vec(&v)?;
@@ -313,7 +313,7 @@ fn main() -> Result<()> {
     let total = rest[1].parse::<u64>()?;
     ensure!(total <= LIMIT);
     let mut input = io::stdin().lock();
-    let mut buf = vec![0; BATCH];
+    let mut buf = Vec::new();
     let mut h = [0; 12];
     while input.read(&mut h[..1])? == 1 {
         input.read_exact(&mut h[1..])?;
@@ -321,10 +321,15 @@ fn main() -> Result<()> {
         let size = u32::from_be_bytes(h[8..].try_into()?) as usize;
         ensure!(
             offset <= total
-                && [BLOCK, BATCH]
-                    .iter()
-                    .any(|n| size == (*n).min((total - offset) as usize))
+                && size <= BATCH
+                && size as u64 <= total - offset
+                && (size as u64 == total - offset
+                    || size == BLOCK
+                    || (size >= 4 * BLOCK && size.is_multiple_of(BLOCK)))
         );
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
         input.read_exact(&mut buf[..size])?;
         let v = apply(
             path,

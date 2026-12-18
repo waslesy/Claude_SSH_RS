@@ -28,7 +28,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::timeout;
 
 const BLOCK: usize = 65536;
-const BATCH: usize = 8 * BLOCK;
+const BATCH: usize = 64 * BLOCK;
 const MAX_UPLOAD: u64 = 1024 * 1024 * 1024;
 const PENDING: Duration = Duration::from_secs(600);
 const IDLE: Duration = Duration::from_secs(3600);
@@ -589,6 +589,14 @@ async fn info(
         _ => api(S::BAD_GATEWAY, json!({"error":"unknown_check_offset"})),
     }
 }
+// Keep the single 64 KiB legacy frame. Only the final slice may be unaligned.
+fn valid_batch(size: usize, remaining: u64) -> bool {
+    size <= BATCH
+        && (size as u64 <= remaining)
+        && (size as u64 == remaining
+            || size == BLOCK
+            || (size >= 4 * BLOCK && size.is_multiple_of(BLOCK)))
+}
 async fn put(
     State(state): State<Arc<Transfers>>,
     Path(key): Path<String>,
@@ -614,9 +622,7 @@ async fn put(
     if identity.len() != 64
         || !identity.bytes().all(|b| b.is_ascii_hexdigit())
         || offset > total
-        || ![BLOCK, BATCH]
-            .iter()
-            .any(|&size| body.len() as u64 == (total - offset).min(size as u64))
+        || !valid_batch(body.len(), total - offset)
     {
         return api(S::BAD_REQUEST, json!({"error":"invalid_chunk"}));
     }
@@ -925,6 +931,20 @@ mod tests {
         assert_eq!(g.deadline, start + LIFETIME);
         g.deadline = Instant::now();
         assert!(!cookie_ok(&headers, &g));
+    }
+    #[test]
+    fn adaptive_batch_boundaries() {
+        for size in [BLOCK, 4 * BLOCK, 5 * BLOCK, BATCH] {
+            assert!(valid_batch(size, 2 * BATCH as u64));
+        }
+        for size in [0, BLOCK - 1, 2 * BLOCK, 4 * BLOCK + 1, BATCH + 1] {
+            assert!(!valid_batch(size, 2 * BATCH as u64));
+        }
+        for size in [0, 1, 2 * BLOCK, 4 * BLOCK + 1, BATCH] {
+            assert!(valid_batch(size, size as u64));
+        }
+        assert!(!valid_batch(BATCH + 1, BATCH as u64 + 1));
+        assert!(!valid_batch(BLOCK, 1));
     }
     #[test]
     fn single_range_boundaries() {
