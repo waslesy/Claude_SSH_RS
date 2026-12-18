@@ -816,15 +816,15 @@ mod tests {
     #[tokio::test]
     async fn known_alias_requires_ssh_for_live_sampling() {
         assert_eq!(
-            hosts(json!({"host":"beta"})).await.unwrap_err(),
+            hosts(json!({"host":"alpha"})).await.unwrap_err(),
             "未配置 SSH"
         );
     }
 
     #[tokio::test]
     async fn rejects_unknown_alias_instead_of_substituting() {
-        let error = hosts(json!({"host":"beta"})).await.unwrap_err();
-        assert!(error.contains("beta") && error.contains("beta"));
+        let error = hosts(json!({"host":"Alpha"})).await.unwrap_err();
+        assert!(error.contains("Alpha") && error.contains("alpha"));
     }
 
     #[tokio::test]

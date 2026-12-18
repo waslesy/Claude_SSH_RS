@@ -25,7 +25,7 @@ alias = "bench-beta"
 alias = "bench-gamma"
 
 # 如需启用 run，将 run_enabled = true 写在对应 [[hosts]] 中、[hosts.ssh] 前。
-# 首次启用脚本：在目标机从仓库目录运行（详见 README.md 的快速开始）
+# 首次启用脚本：在目标机从仓库目录运行（详见 readme.md 的快速开始）
 # sudo bash sandbox/init.sh /opt/claude-ssh-runtime-v1 /usr/local/libexec/claude-file-helper
 # 第二个参数必须是已安装的 [hosts.ssh].file_helper.path。清单只在初始化时安装，不在请求中装包。
 # root 是独立的只读运行时，不是宿主根。仅列获准的普通日志，挂到 /logs/<文件名>，缺失跳过。

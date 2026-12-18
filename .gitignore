@@ -1,7 +1,7 @@
 /target/
 /.cargo/config.toml
 /config.toml
-/mcp-example-accept*.json
+/mcp-accept*.json
 *.log
 *.jsonl
 __pycache__/
