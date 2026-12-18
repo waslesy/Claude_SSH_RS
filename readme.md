@@ -1,10 +1,24 @@
 # Claude-SSH · Rust 版
 
-Claude-SSH 是一个供 AI Agent 管理 Linux 主机的 SSH 网关。客户端通过 MCP 调用 `hosts`、`run`、`totp` 和 `transfer`。网关负责 SSH 连接、执行隔离、临时授权和文件操作。支持本机 stdio 和回环地址上的 Streamable HTTP。
+Claude-SSH 是一个**面向个人使用的服务器运维网关**。和旧版一样，它让你通过 AI Agent 管理自己的 Linux 服务器，不以多租户团队管理为目标。客户端通过 MCP 调用 `hosts`、`run`、`totp` 和 `transfer`。网关负责 SSH 连接、执行隔离、临时授权和文件操作。支持本机 stdio 和回环地址上的 Streamable HTTP。
 
 这是从零重写的 Rust 项目，不是[旧版 TypeScript 项目](https://github.com/waslesy/Claude-SSH)的原地升级。不要沿用旧版的命令分级、黄色授权或配置文件。
 
 **第一次部署？** 先按 [1](#1-部署前先分清三端) 到 [4](#4-连接-mcp-客户端) 接通一台主机，用 `hosts` 验证。再按需启用 [TOTP](#5-totp-配对与红窗)、[沙箱](#6-在目标机安装只读沙箱) 和 [文件传输](#8-文件传输)。遇到问题见 [排错表](#9-排错表)。
+
+## 目录
+
+- [设计与权限](#设计与权限)
+- [1. 部署前先分清三端](#1-部署前先分清三端) · [Ubuntu 24.04 的 polkit 示例](#ubuntu-2404-的-polkit-示例)
+- [2. 构建与安装](#2-构建与安装)
+- [3. 单主机配置](#3-写一份能接入真实主机的配置)
+- [4. 连接 MCP 客户端](#4-连接-mcp-客户端) · [HTTP](#http手机桌面客户端或跨设备使用) · [反向代理](#外部代理需要转发什么) · [stdio](#stdio客户端与网关在同一环境)
+- [5. TOTP 配对与红窗](#5-totp-配对与红窗) · [首次绑定](#首次绑定二选一) · [日常开窗](#日常开窗)
+- [6. 在目标机安装只读沙箱](#6-在目标机安装只读沙箱) · [沙箱验收](#验收先不开红窗)
+- [7. 日常运维示例](#7-日常运维示例)
+- [8. 文件传输](#8-文件传输)
+- [9. 排错表](#9-排错表)
+- [开发与验证](#开发与验证) · [许可证](#许可证)
 
 ## 设计与权限
 
@@ -47,6 +61,29 @@ Shell 的管道、转义、解释器和项目脚本可以组合出大量等价�
 | 构建沙箱 | Debian/Ubuntu、`mmdebstrap`、构建时可访问软件源；运行脚本时不需要联网 |
 
 注意：网关直接调用 `systemd-run`，**不会自动加 `sudo`**。账户能执行 `sudo systemd-run` 不代表能直接启动系统级瞬态服务。仅装了 systemd 软件包、PID 1 不是 systemd 的容器或 WSL 不能据此判定可运行沙箱。
+
+### Ubuntu 24.04 的 polkit 示例
+
+在**目标机**以实际 SSH 账户直接运行下面的命令，不加 `sudo`。若正常退出，无需添加规则；若提示需要交互认证，再核对系统策略。
+
+```bash
+/usr/bin/systemd-run --no-ask-password --quiet --wait --pipe --collect /usr/bin/true
+```
+
+> **仅适用于已被信任为管理员的专用账户。** `org.freedesktop.systemd1.manage-units` 允许管理系统服务、启动任意系统级瞬态服务，实际可获得 root 权限。这是授予 SSH 账户的常驻权限，不受网关红窗控制，也不只限于 Claude-SSH。不要为只读或普通账户添加此规则。
+
+如果确认要给予该权限，可由目标机管理员创建 `/etc/polkit-1/rules.d/49-claude-ssh.rules`，将 `ops` 换成实际的 SSH 用户名（不是网关的 `principal`）：
+
+```javascript
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "ops") {
+        return polkit.Result.YES;
+    }
+});
+```
+
+文件由 root 管理，普通用户不可写。规则加载后用同一账户重试上面的命令，再做[沙箱验收](#验收先不开红窗)。若不再需要这项授权，移除该规则并复核账户权限。只使用 `hosts` 或文件操作时，无须为此授权。
 
 ## 2. 构建与安装
 
@@ -196,6 +233,8 @@ stdio 进程不启动网页服务。未配对时 `setup` 会返回操作指引�
 1. 调用 `totp`：`{"action":"setup"}`。结果包含 `challenge` 和有效期 10 分钟的链接。
 2. 用自己的浏览器打开链接，验证器扫码。如果网关在远端，浏览器所在机器可通过 SSH 本地端口转发访问相同的回环端口。**请求必须抵达生成挑战的同一个网关进程**。
 3. 在同一 MCP 逻辑会话调用 `totp`：`{"action":"verify","challenge":"<上一步的挑战>","code":"<六位码>"}`。返回 `paired` 表示种子已写入并生效，不等于已经开窗。
+
+**首次绑定完成后**，如果曾为配对临时开放反向代理的 `/pair/`，请移除这条转发规则，检查配置并重新加载代理。若还存在通配转发，确认外部请求不能再访问 `/pair/`。日常开窗通过 `/mcp` 完成，不依赖配对页面；保留所需的 `/mcp` 和 `/file/` 路由即可。
 
 ### 日常开窗
 
