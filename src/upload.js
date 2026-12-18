@@ -59,7 +59,7 @@ button.addEventListener('click', async () => {
                 result.textContent = '已收齐但未确认发布，请核对远端状态'; return;
             }
             result.textContent = `${offset} / ${f.size} 字节`;
-            const next = Math.min(offset + block, f.size);
+            const next = Math.min(offset + 8 * block, f.size);
             try {
                 state = await request('data', {method:'PUT', headers:{'Upload-Offset': String(offset), 'Upload-Length': String(f.size), 'Upload-Identity': identity}, body: f.slice(offset, next)});
                 if (state.offset !== next || state.done !== (next === f.size)) throw new Error(messages.invalid_receipt);

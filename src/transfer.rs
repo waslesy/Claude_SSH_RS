@@ -28,6 +28,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio::time::timeout;
 
 const BLOCK: usize = 65536;
+const BATCH: usize = 8 * BLOCK;
 const MAX_UPLOAD: u64 = 256 * 1024 * 1024;
 const PENDING: Duration = Duration::from_secs(600);
 const SESSION: Duration = Duration::from_secs(3600);
@@ -63,6 +64,7 @@ struct Grant {
     cookie: Option<String>,
     upload: Option<(u64, String)>,
     completion: Completion,
+    writer: Option<(Instant, tokio::process::Child)>,
 }
 #[derive(PartialEq, Eq)]
 enum Completion {
@@ -114,6 +116,7 @@ impl Transfers {
                     cookie: None,
                     upload: None,
                     completion: Completion::Pending,
+                    writer: None,
                 })),
             }),
         );
@@ -216,13 +219,58 @@ impl Transfers {
     fn get(&self, key: &str) -> Option<Arc<Ticket>> {
         self.entries.lock().unwrap().get(key).cloned()
     }
-    async fn remote(&self, t: &Ticket, key: &str, request: Chunk<'_>) -> Result<Value, String> {
-        let (op, input) = match request {
-            Chunk::Status => ("status".into(), None),
-            Chunk::Clean => ("clean".into(), None),
-            Chunk::Put(offset, total, identity, bytes) => {
-                (format!("put {identity} {offset} {total}"), Some(bytes))
+    // Take ownership across await: cancelled or broken requests must never leave
+    // unread replies on a channel reused by a later PUT.
+    async fn write_chunk(
+        &self,
+        t: &Ticket,
+        key: &str,
+        g: &mut Grant,
+        offset: u64,
+        body: &[u8],
+    ) -> std::io::Result<Value> {
+        let (total, identity) = g.upload.as_ref().unwrap();
+        let mut child = match g.writer.take() {
+            Some((at, c)) if at.elapsed() < Duration::from_secs(45) && c.id().is_some() => c,
+            _ => {
+                let deadline = tokio::time::Instant::now() + ssh::IO_BUDGET;
+                let socket = self
+                    .pool
+                    .socket(&t.host, &t.ssh, deadline)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                let cmd = format!(
+                    "/usr/bin/python3 -I -c {} {} {} stream {} {}",
+                    ssh::quote(include_str!("transfer.py")),
+                    ssh::quote(&t.path),
+                    ssh::quote(key),
+                    ssh::quote(identity),
+                    total
+                );
+                ssh::channel(socket, &t.ssh, &cmd)
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?
             }
+        };
+        let input = child.stdin.as_mut().unwrap();
+        input.write_u64(offset).await?;
+        input.write_u32(body.len() as u32).await?;
+        input.write_all(body).await?;
+        input.flush().await?;
+        let mut ack = [0; 256];
+        child.stdout.as_mut().unwrap().read_exact(&mut ack).await?;
+        let v: Value = serde_json::from_slice(&ack)?;
+        let next = offset + body.len() as u64;
+        if next < *total && v["done"] == false && v["offset"] == next && v["persisted"] == next {
+            g.writer = Some((Instant::now(), child));
+        }
+        Ok(v)
+    }
+    async fn remote(&self, t: &Ticket, key: &str, request: Chunk) -> Result<Value, String> {
+        let op = match request {
+            Chunk::Status => "status",
+            Chunk::Clean => "clean",
         };
         let cmd = format!(
             "/usr/bin/python3 -I -c {} {} {} {op}",
@@ -230,7 +278,7 @@ impl Transfers {
             ssh::quote(&t.path),
             ssh::quote(key)
         );
-        let bytes = ssh::exchange(&self.pool, &t.host, &t.ssh, cmd, input, 100_000).await?;
+        let bytes = ssh::exchange(&self.pool, &t.host, &t.ssh, cmd, None, 100_000).await?;
         serde_json::from_slice(&bytes).map_err(|_| "远端未确认传输状态".into())
     }
     async fn clean(&self, t: &Ticket, key: &str) -> bool {
@@ -239,6 +287,7 @@ impl Transfers {
             .is_ok_and(|v| v["done"] == true)
     }
     async fn confirm(&self, t: &Ticket, key: &str, g: &mut Grant) {
+        g.writer = None;
         g.completion = Completion::Published;
         if self.clean(t, key).await {
             g.completion = Completion::Done;
@@ -267,34 +316,47 @@ impl Transfers {
             .map(|(k, t)| (k.clone(), t.clone()))
             .collect();
         for (key, t) in entries {
-            let Ok(g) = t.gate.try_lock() else { continue };
+            let Ok(mut g) = t.gate.try_lock() else {
+                continue;
+            };
+            if g.writer.as_ref().is_some_and(|(at, _)| {
+                now.saturating_duration_since(*at) >= Duration::from_secs(45)
+            }) || g.deadline <= now
+            {
+                g.writer = None;
+            }
             if g.deadline > now {
                 continue;
             }
+            let pending = g.upload.is_some() && g.completion != Completion::Done;
+            // Keep the expired entry inaccessible until there is room; never evict
+            // another ticket's only cleanup record to admit this one.
+            if pending && backlog.len() >= 128 {
+                continue;
+            }
             self.entries.lock().unwrap().remove(&key);
-            if g.upload.is_some() && g.completion != Completion::Done {
+            if pending {
                 drop(g);
-                if backlog.len() == 128 {
-                    backlog.pop_front();
-                    tracing::warn!(
-                        "expired upload cleanup backlog full; remote residue may remain"
-                    );
-                }
                 backlog.push_back((key, t));
             }
         }
-        if let Ok(_slot) = self.slots.try_acquire()
-            && let Some((key, ticket)) = backlog.pop_front()
-            && !self.clean(&ticket, &key).await
-        {
-            backlog.push_back((key, ticket));
+        for _ in 0..backlog.len().min(8) {
+            let Ok(_slot) = self.slots.try_acquire() else {
+                break;
+            };
+            let Some((key, ticket)) = backlog.pop_front() else {
+                break;
+            };
+            if !self.clean(&ticket, &key).await {
+                backlog.push_back((key, ticket));
+                break;
+            }
         }
     }
 }
-enum Chunk<'a> {
+enum Chunk {
     Status,
     Clean,
-    Put(u64, u64, &'a str, &'a [u8]),
 }
 fn cookie_ok(headers: &HeaderMap, g: &Grant) -> bool {
     g.deadline > Instant::now()
@@ -450,7 +512,7 @@ fn remote_error(v: Value) -> Response {
 fn published(total: u64, identity: &str) -> Response {
     api(
         S::OK,
-        json!({"done":true,"offset":total,"total":total,"identity":identity,
+        json!({"done":true,"offset":total,"persisted":total,"total":total,"identity":identity,
         "algorithm":"sha256-of-sha256-64k"}),
     )
 }
@@ -523,7 +585,9 @@ async fn put(
         || !identity.bytes().all(|b| b.is_ascii_hexdigit())
         || total > MAX_UPLOAD
         || offset > total
-        || body.len() as u64 != (total - offset).min(BLOCK as u64)
+        || ![BLOCK, BATCH]
+            .iter()
+            .any(|&size| body.len() as u64 == (total - offset).min(size as u64))
     {
         return api(S::BAD_REQUEST, json!({"error":"invalid_chunk"}));
     }
@@ -552,17 +616,20 @@ async fn put(
         return api(S::SERVICE_UNAVAILABLE, json!({"error":"busy"}));
     };
     g.upload.get_or_insert_with(|| (total, identity.into()));
-    match state
-        .remote(&t, &key, Chunk::Put(offset, total, identity, &body))
-        .await
-    {
-        Ok(v) if v.get("error").is_some() => remote_error(v),
-        Ok(v) if v["done"] == true && v["offset"] == total => {
+    let reply = timeout(
+        ssh::IO_BUDGET,
+        state.write_chunk(&t, &key, &mut g, offset, &body),
+    )
+    .await;
+    match reply {
+        Ok(Ok(v)) if v.get("error").is_some() => remote_error(v),
+        Ok(Ok(v)) if v["done"] == true && v["offset"] == total => {
             state.confirm(&t, &key, &mut g).await;
             published(total, identity)
         }
-        Ok(v)
+        Ok(Ok(v))
             if v["done"] == false
+                && v["persisted"] == v["offset"]
                 && v["offset"] == offset + body.len() as u64
                 && offset + (body.len() as u64) < total =>
         {
@@ -763,10 +830,15 @@ async fn script() -> Response {
 pub fn routes(t: Arc<Transfers>) -> Router {
     Router::new()
         .route("/file/upload.js", get(script))
-        .route("/file/{key}/", get(view).post(redeem))
+        .route(
+            "/file/{key}/",
+            get(view).post(redeem).layer(DefaultBodyLimit::max(BLOCK)),
+        )
         .route("/file/{key}/offset", get(info))
-        .route("/file/{key}/data", get(download).put(put))
-        .layer(DefaultBodyLimit::max(BLOCK))
+        .route(
+            "/file/{key}/data",
+            get(download).put(put).layer(DefaultBodyLimit::max(BATCH)),
+        )
         .with_state(t)
 }
 
