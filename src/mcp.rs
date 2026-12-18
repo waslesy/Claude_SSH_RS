@@ -68,7 +68,9 @@ struct RunCall {
     service: Option<String>,
     #[schemars(description = "exec：字面量参数向量，程序名放第一个元素。")]
     argv: Option<Vec<String>>,
-    #[schemars(description = "exec：与 source 成对，脚本在只读沙箱里运行。")]
+    #[schemars(
+        description = "exec：与 source 成对。隔离根不是宿主文件系统；仅见运行时自带的 /etc、获准的 /logs 等。system_info=true 时有实时只读 /proc 系统信息，否则仅进程子集。"
+    )]
     language: Option<crate::run::Language>,
     source: Option<String>,
     cwd: Option<String>,
@@ -130,6 +132,37 @@ fn public_tree(host: &HostConfig, path: &str) -> bool {
 /// Names that never read as ordinary: secrets first, convenience second.
 fn sensitive(path: &str) -> bool {
     crate::classify::sensitive(path)
+}
+
+// Preserve reason/state and the MCP error bit; add one shape for refusals.
+fn explain_run(body: &mut Value, alias: &str, host: Option<&HostConfig>) {
+    let reason = body["reason"].as_str().unwrap_or_default().to_owned();
+    let (message, hint) = match reason.as_str() {
+        "read_only_runtime_unavailable" => {
+            body["state"] = json!("not_started");
+            (
+                "沙箱不可用",
+                format!("用 hosts(host=\"{alias}\") 查配置或 action=read；宿主执行需为 {alias} 开红窗后使用 argv。"),
+            )
+        }
+        "service_not_authorized" => {
+            body["allowed"] = json!(host.map_or(&[][..], |h| h.diagnostic_services.as_slice()));
+            ("服务未授权", "从 allowed 选择完整 .service 名称。".into())
+        }
+        "red_window_required" => (
+            "需要红窗",
+            format!("用 totp(action=verify, host=\"{alias}\", summary, code) 开窗；硬件信息可用 hosts。"),
+        ),
+        _ => (reason.as_str(), "核对参数、主机配置或详细错误。".into()),
+    };
+    let code = reason.split(':').next().unwrap_or_default();
+    body["code"] = json!(if !code.is_empty() && code.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') {
+        code
+    } else {
+        "run_error"
+    });
+    body["message"] = json!(message);
+    body["hint"] = json!(hint);
 }
 
 impl ClaudeSsh {
@@ -256,9 +289,12 @@ impl ClaudeSsh {
         } else {
             path
         };
-        // Public read mode applies only to non-sensitive paths.
-        let gated = sensitive(&target);
-        let public = !gated && (public_tree(entry, &target) || target == "/usr/lib/os-release");
+        // Keep the general /proc classification (including edits) intact. Only exact
+        // metadata reads use the helper's strict component-by-component no-follow mode.
+        let metadata = crate::classify::PROC_METADATA.contains(&target.as_str());
+        let gated = !metadata && sensitive(&target);
+        let public = metadata
+            || (!gated && (public_tree(entry, &target) || target == "/usr/lib/os-release"));
         if gated && self.red_grant(&session, &host).is_err() {
             return Err("red_window_required".into());
         }
@@ -270,7 +306,8 @@ impl ClaudeSsh {
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<ReadBudget>())
             .unwrap_or(&fallback);
-        let want_digest = offset == 0
+        let want_digest = !metadata
+            && offset == 0
             && (entry.editable_files.contains(&target) || self.red_grant(&session, &host).is_ok());
         let (text, truncated, remote_sha) = tokio::select! {
             biased;
@@ -292,7 +329,7 @@ impl ClaudeSsh {
         }
         use sha2::{Digest, Sha256};
         let sha256 = remote_sha.or_else(|| {
-            (offset == 0 && !truncated)
+            (!metadata && offset == 0 && !truncated)
                 .then(|| data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes())))
         });
         let mut body = json!({
@@ -390,6 +427,29 @@ impl ClaudeSsh {
     async fn run(
         &self,
         Parameters(q): Parameters<RunCall>,
+        extensions: rmcp::model::Extensions,
+        cancelled: tokio_util::sync::CancellationToken,
+    ) -> rmcp::model::CallToolResult {
+        use rmcp::model::CallToolResult;
+        let alias = q.host.clone();
+        let host = self.host(&alias).ok();
+        let (mut body, error) = match self.dispatch(q, extensions, cancelled).await {
+            Ok(Json(value)) => (value, false),
+            Err(err) => (json!({"host":alias,"reason":err}), true),
+        };
+        if body.get("reason").is_some() {
+            explain_run(&mut body, &alias, host);
+        }
+        if error {
+            CallToolResult::structured_error(body)
+        } else {
+            CallToolResult::structured(body)
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        q: RunCall,
         extensions: rmcp::model::Extensions,
         cancelled: tokio_util::sync::CancellationToken,
     ) -> Result<Json<Value>, String> {
@@ -623,7 +683,16 @@ impl ClaudeSsh {
                 .auth
                 .as_ref()
                 .map_or(0, |a| a.remaining(&session, &host.alias));
-            entry["sandbox"] = host.green_scripts.is_some().into();
+            entry["sandbox_configured"] = host.green_scripts.is_some().into();
+            entry["sandbox"] = json!(
+                host.green_scripts.is_some()
+                    && host.run_enabled
+                    && host.ssh.is_some()
+                    && self.auth.is_some()
+            );
+            entry["system_info"] =
+                json!(host.green_scripts.as_ref().is_some_and(|p| p.system_info));
+            entry["diagnostic_services"] = json!(host.diagnostic_services);
             entry["red"] = red.into();
             hosts.push(entry);
         }

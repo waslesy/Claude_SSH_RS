@@ -1,6 +1,15 @@
 //! 路径敏感度判断。沙箱是命令执行的唯一边界；命令分级已删除。
 //! `mcp.rs` 用这些规则为文件读取和编辑检查红窗。
 
+/// Only these exact, non-process paths may be read without a grant. Never an edit exemption.
+pub const PROC_METADATA: [&str; 5] = [
+    "/proc/cpuinfo",
+    "/proc/version",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/loadavg",
+];
+
 /// 标记已知的凭据路径和可能暴露进程信息的路径。
 pub fn sensitive(path: &str) -> bool {
     const MARKERS: &[&str] = &[
@@ -57,6 +66,9 @@ mod tests {
 
     #[test]
     fn read_and_edit_gating_share_one_definition() {
+        for path in PROC_METADATA {
+            assert!(protected(path), "metadata reads must not exempt edits: {path}");
+        }
         assert!(protected("/etc/nginx/nginx.conf"));
         assert!(protected("/var/log/app/x.log"));
         assert!(protected("/srv/app/.env"));

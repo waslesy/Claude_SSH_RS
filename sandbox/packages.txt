@@ -1,0 +1,40 @@
+# Debian / Ubuntu, one package per line. apt resolves runtime dependencies.
+# Add a package here, then build a NEW runtime with sandbox/init.sh.
+
+# Interpreters used by run(language=...)
+dash
+bash
+python3
+python3-venv
+nodejs
+
+# Inspection and file tools
+coreutils
+grep
+mawk
+sed
+findutils
+procps
+util-linux
+file
+less
+diffutils
+tar
+gzip
+bzip2
+xz-utils
+zip
+unzip
+jq
+
+# Network clients and certificates (useful during maintenance; runtime has no network)
+curl
+wget
+ca-certificates
+git
+
+# Small build toolchain for native Python/Node modules
+make
+gcc
+g++
+pkg-config

@@ -25,10 +25,13 @@ alias = "bench-beta"
 alias = "bench-gamma"
 
 # 如需启用 run，将 run_enabled = true 写在对应 [[hosts]] 中、[hosts.ssh] 前。
-# 主机可选配置 green_scripts。root 是目标机专用的、由管理员维护的最小运行时根目录。
-# 其中只放可信解释器、运行库及工具。logs 可省略，缺失文件跳过，仅列获准的普通文件，脚本从 /logs/<文件名> 读取。
+# 首次启用脚本：在目标机从仓库目录运行（详见 sandbox/README.md）
+# sudo bash sandbox/init.sh /opt/claude-ssh-runtime-v1 /usr/local/libexec/claude-file-helper
+# 第二个参数必须是已安装的 [hosts.ssh].file_helper.path。清单只在初始化时安装，不在请求中装包。
+# root 是独立的只读运行时，不是宿主根。仅列获准的普通日志，挂到 /logs/<文件名>，缺失跳过。
 # [hosts.green_scripts]
-# root = "/opt/claude-ssh-readonly-root"
+# root = "/opt/claude-ssh-runtime-v1"
+# system_info = true # 显式启用实时只读 /proc 系统视图，仍隐藏其他用户进程。省略时保留旧的 PID 子集。
 # logs = ["/var/log/myapp/access.log"]
 # 可选开发副本，仅限配好原生 Worker、/source、工具链、离线 /vendor 的专用隔离根。
 # project = "demo-v1" # 1–32 位字母数字或连字符；源版本变化须换名。

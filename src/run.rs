@@ -91,7 +91,7 @@ impl RunRequest {
                 (args, String::new(), false)
             }
             (None, Some(lang), Some(src)) if src.len() <= MAX_SOURCE && !src.contains('\0') => {
-                // The sandbox is the constraint: no network, read-only system, only /logs.
+                // Interpreters run inside the configured root, never on the host as a fallback.
                 let args = match lang {
                     Language::Python => vec!["/usr/bin/python3", "-I", "-"],
                     Language::Js => vec!["/usr/bin/node", "--max-old-space-size=96", "-"],
@@ -144,9 +144,14 @@ fn one_line(host: &str, v: &Value, start: Instant) -> String {
     let elapsed = start.elapsed().as_millis();
     match v["state"].as_str().unwrap_or_default() {
         "exited" => format!(
-            "{host} · exit {} · {} 行 · {elapsed}ms",
+            "{host} · exit {} · {} 行 · {elapsed}ms{}",
             v["exit_code"].as_u64().unwrap_or_default(),
             v["stdout"].as_str().map_or(0, |text| text.lines().count()),
+            if v["stderr"].as_str().is_some_and(|s| !s.is_empty()) {
+                " · 有 stderr，请核对"
+            } else {
+                ""
+            },
         ),
         "signaled" => format!(
             "{host} · 信号 {} · {elapsed}ms",
@@ -447,17 +452,27 @@ fn sandbox_options(profile: &GreenScripts, session: &str, host: &str) -> (String
         concat!(
             "--property=RootDirectory={} --property=DynamicUser=yes --property=MountAPIVFS=yes ",
             "--property=ProtectSystem=strict --property=PrivateDevices=yes --property=PrivateNetwork=yes ",
-            "--property=PrivateIPC=yes --property=ProtectProc=invisible --property=ProcSubset=pid ",
+            "--property=PrivateIPC=yes --property=ProtectProc=invisible ",
             "--property=ProtectControlGroups=yes --property=ProtectKernelTunables=yes ",
             "--property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=RestrictNamespaces=yes ",
             "--property=SystemCallArchitectures=native --property=SystemCallErrorNumber=EPERM ",
             "'--property=SystemCallFilter=~connect @mount @privileged @keyring @aio' ",
-            "'--property=TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=32M,mode=1777 /run:ro /dev/shm:ro' ",
+            // DynamicUser implies PrivateTmp; disconnected uses a fresh tmpfs (not host /tmp).
+            "--property=PrivateTmp=disconnected ",
+            "'--property=TemporaryFileSystem=/run:ro /dev/shm:ro' ",
             "--working-directory=/tmp --setenv=HOME=/tmp --setenv=TMPDIR=/tmp ",
             "--property=BindReadOnlyPaths=/sys/fs/cgroup"
         ),
         profile.root
     );
+    // Keep existing profiles PID-only. The opt-in is a live, read-only procfs,
+    // not a five-file snapshot; hidepid, private networking and seccomp still apply.
+    if profile.system_info {
+        // '+' resolves the mount inside RootDirectory, not against the host root.
+        opts.push_str(" --property=ProcSubset=all --property=ReadOnlyPaths=+/proc");
+    } else {
+        opts.push_str(" --property=ProcSubset=pid");
+    }
     if let Some(project) = &profile.project {
         use sha2::{Digest, Sha256};
         let key = Sha256::digest(format!("{host}\0{session}\0{}", profile.root));
@@ -636,6 +651,7 @@ mod tests {
     fn project_directory_scoped_to_host_and_session() {
         let mut p = GreenScripts {
             root: "/srv/isolated".into(),
+            system_info: false,
             project: Some("demo".into()),
             logs: vec![],
         };
@@ -661,6 +677,7 @@ mod tests {
         std::fs::write(&log, b"ok").unwrap();
         let profile = GreenScripts {
             root: "/srv/sandbox".into(),
+            system_info: false,
             project: None,
             logs: vec![log.display().to_string(), missing.display().to_string()],
         };
@@ -677,6 +694,8 @@ mod tests {
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(":/logs/present:norbind") && !args.contains("missing"));
         assert!(args.contains("PrivateNetwork=yes") && args.contains("DynamicUser=yes"));
+        assert!(args.contains("PrivateTmp=disconnected"));
+        assert!(!args.contains("TemporaryFileSystem=/tmp"));
         symlink(&log, &missing).unwrap();
         assert!(!run().status.success());
         std::fs::remove_dir_all(root).unwrap();

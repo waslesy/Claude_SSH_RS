@@ -13,6 +13,8 @@ snapshot
 sleep 0.21
 printf 'second\n'
 snapshot
+# Only report a model supplied by the guest kernel, never infer one from cache size.
+awk '/^model name[[:space:]]*:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); if (length) {print "cpu_model",substr($0,1,256); exit}}' /proc/cpuinfo
 awk '/^MemTotal:/ {print "mem_total_kb",$2} /^MemAvailable:/ {print "mem_available_kb",$2}' /proc/meminfo
 awk '{print "load_1",$1; print "load_5",$2; print "load_15",$3}' /proc/loadavg
 df -k --output=size,avail / | awk 'NR==2 {print "disk_total_kb",$1; print "disk_available_kb",$2}'

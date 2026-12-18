@@ -50,7 +50,8 @@ fn counters(s: &str) -> Option<(u64, u64)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 fn parse(bytes: &[u8]) -> Result<(Value, Value), String> {
-    let mut system = json!({"os":null,"kernel":null,"arch":null,"hostname":null,"uptime_s":null});
+    let mut system = json!({"os":null,"kernel":null,"arch":null,"hostname":null,"uptime_s":null,
+        "cpu_model":null});
     let mut usage = json!({"cpu_percent":null,"net_rx_bps":null,"net_tx_bps":null,
         "mem_total_kb":null,"mem_available_kb":null,"load_1":null,"load_5":null,"load_15":null,
         "disk_total_kb":null,"disk_available_kb":null,"sampled_at":null});
@@ -69,7 +70,9 @@ fn parse(bytes: &[u8]) -> Result<(Value, Value), String> {
             "time" => snap.time = val.parse().ok(),
             "cpu" => snap.cpu = counters(val),
             "net" => snap.net = counters(val),
-            "os" | "kernel" | "arch" | "hostname" if !val.is_empty() => system[key] = json!(val),
+            "os" | "kernel" | "arch" | "hostname" | "cpu_model" if !val.is_empty() => {
+                system[key] = json!(val)
+            }
             "load_1" | "load_5" | "load_15" => usage[key] = json!(val.parse::<f64>().ok()),
             "mem_total_kb" | "mem_available_kb" | "disk_total_kb" | "disk_available_kb"
             | "sampled_at" => usage[key] = json!(val.parse::<u64>().ok()),
@@ -108,6 +111,12 @@ fn parse(bytes: &[u8]) -> Result<(Value, Value), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_model_stays_unknown() {
+        let (system, _) = parse(b"kernel linux\n").unwrap();
+        assert_eq!(system.get("cpu_model"), Some(&Value::Null));
+    }
+
     #[test]
     fn rates_and_unknowns() {
         let (_,u)=parse(b"time 1\ncpu 20 10\nnet 500 100\nsecond\ntime 1.25\ncpu 40 15\nnet 2 150\nkernel linux\n").unwrap();

@@ -44,6 +44,9 @@ pub struct HostConfig {
 #[serde(deny_unknown_fields)]
 pub struct GreenScripts {
     pub root: String,
+    /// Expose read-only system procfs, still hiding other users' processes. Opt-in only.
+    #[serde(default)]
+    pub system_info: bool,
     /// A pre-staged /source and optional /vendor inside the dedicated root.
     pub project: Option<String>,
     #[serde(default)]
