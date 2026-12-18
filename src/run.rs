@@ -297,6 +297,7 @@ pub async fn execute(
     let mut out = Preview::default();
     let mut err = Preview::default();
     let mut sent = false;
+    let mut cancelling = false;
     let mut before_go = if task.sandboxed {
         "read_only_runtime_unavailable"
     } else {
@@ -342,30 +343,54 @@ pub async fn execute(
                 Err(e) => return Err(io::Error::other(e)),
             }
 
-            loop {
-                let (tag, data) = frame(&mut stdout).await?;
-                match tag {
-                    b'O' => out.push(&data),
-                    b'E' => err.push(&data),
-                    b'T' => return terminal(&data).map(Some),
-                    _ => return Err(io::Error::other("invalid worker frame")),
+            // Keep the same read future across cancellation: a frame may be half read.
+            let receive = async {
+                loop {
+                    let (tag, data) = frame(&mut stdout).await?;
+                    match tag {
+                        b'O' => out.push(&data),
+                        b'E' => err.push(&data),
+                        b'T' => return terminal(&data).map(Some),
+                        b'C' if data.is_empty() => return Ok(Some(json!({"state":"cancelled"}))),
+                        _ => return Err(io::Error::other("invalid worker frame")),
+                    }
+                }
+            };
+            tokio::pin!(receive);
+            tokio::select! {
+                biased;
+                reply = &mut receive => reply,
+                _ = cancelled.cancelled() => {
+                    cancelling = true;
+                    stdin.write_all(b"C").await?;
+                    receive.await
                 }
             }
         };
         // SSH diagnostic stderr is separate from program stderr. Always drain both.
         tokio::join!(exchange, drain(stderr), child.wait())
     });
-    let result = tokio::select! {
-        result = execution => Some(result),
-        _ = cancelled.cancelled() => None,
+    // Cancellation before GO is checked above. After GO allow bounded time for
+    // the control-group stop and the SSH exit status, not the full task budget.
+    let result = {
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            result = &mut execution => Some(result),
+            _ = cancelled.cancelled() => tokio::time::timeout(Duration::from_secs(3),execution).await.ok(),
+        }
     };
     drop(stdin);
-    let was_cancelled = result.is_none();
+    let was_cancelled = cancelled.is_cancelled();
     if was_cancelled {
         tracing::info!(%host, "run cancellation observed");
     }
     let mut response = match result {
-        Some(Ok((Ok(Some(terminal)), _, Ok(status)))) if status.success() => terminal,
+        Some(Ok((Ok(Some(terminal)), _, Ok(status))))
+            if confirmed(&terminal, status.code(), cancelling) =>
+        {
+            terminal
+        }
         Some(Ok((_, Ok(diag), _))) if !sent => {
             let text = diag.text();
             let reason = if text.contains("Unit claude-ssh-task.service was already loaded")
@@ -472,6 +497,14 @@ fn sandbox_options(profile: &GreenScripts, session: &str, host: &str) -> (String
         opts.push_str(" \"$@\"");
     }
     (preflight, opts)
+}
+
+fn confirmed(terminal: &Value, code: Option<i32>, cancelling: bool) -> bool {
+    if terminal["state"] == "cancelled" {
+        cancelling && code == Some(125)
+    } else {
+        code == Some(0)
+    }
 }
 
 fn result_is_unknown(v: &Value) -> bool {
@@ -716,6 +749,20 @@ mod tests {
             .unwrap()
             .duration_since(base);
         assert!(default >= Duration::from_secs(29) && default <= Duration::from_secs(31));
+    }
+
+    #[test]
+    fn cancel_requires_explicit_ack_and_matching_exit() {
+        let ack = json!({"state":"cancelled"});
+        assert!(confirmed(&ack, Some(125), true));
+        assert!(!confirmed(&ack, Some(125), false));
+        for status in [None, Some(0), Some(255)] {
+            assert!(!confirmed(&ack, status, true));
+        }
+        let normal = json!({"state":"exited","exit_code":125});
+        assert!(confirmed(&normal, Some(0), true));
+        assert!(!confirmed(&normal, Some(125), true));
+        assert!(terminal(br#"{"state":"cancelled"}"#).is_err());
     }
 
     #[test]

@@ -79,7 +79,10 @@ def main():
     # The gateway keeps its input pipe open after GO. EOF terminates only this
     # worker. systemd then stops its cgroup, including detached descendants.
     def watch_owner():
-        if not os.read(incoming.fileno(), 1):
+        try:
+            if os.read(incoming.fileno(), 1) == b'C':
+                send(b'C')
+        finally:
             os._exit(125)
 
     threading.Thread(target=watch_owner, daemon=True).start()

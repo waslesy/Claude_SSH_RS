@@ -154,7 +154,9 @@ fn serve() -> Result<()> {
     }
     // EOF makes systemd reap the entire unit (KillMode=control-group).
     thread::spawn(move || {
-        let _ = input.read_exact(&mut go);
+        if input.read_exact(&mut go).is_ok() && go == *b"C" {
+            let _ = send(b'C', &[]);
+        }
         std::process::exit(125)
     });
     let Ok(mut child) = Command::new(&argv[0])
