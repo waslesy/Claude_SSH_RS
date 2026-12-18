@@ -457,8 +457,8 @@ fn sandbox_options(profile: &GreenScripts, session: &str, host: &str) -> (String
             "--property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=RestrictNamespaces=yes ",
             "--property=SystemCallArchitectures=native --property=SystemCallErrorNumber=EPERM ",
             "'--property=SystemCallFilter=~connect @mount @privileged @keyring @aio' ",
-            // DynamicUser implies PrivateTmp; disconnected uses a fresh tmpfs (not host /tmp).
-            "--property=PrivateTmp=disconnected ",
+            // DynamicUser enforces private /tmp and /var/tmp. Let systemd choose its native
+            // backing: 255 only accepts booleans and newer versions can use disconnected tmpfs.
             "'--property=TemporaryFileSystem=/run:ro /dev/shm:ro' ",
             "--working-directory=/tmp --setenv=HOME=/tmp --setenv=TMPDIR=/tmp ",
             "--property=BindReadOnlyPaths=/sys/fs/cgroup"
@@ -694,7 +694,8 @@ mod tests {
         let args = String::from_utf8(output.stdout).unwrap();
         assert!(args.contains(":/logs/present:norbind") && !args.contains("missing"));
         assert!(args.contains("PrivateNetwork=yes") && args.contains("DynamicUser=yes"));
-        assert!(args.contains("PrivateTmp=disconnected"));
+        // Avoid version-specific transient unit properties; DynamicUser is asserted above.
+        assert!(!args.contains("--property=PrivateTmp"));
         assert!(!args.contains("TemporaryFileSystem=/tmp"));
         symlink(&log, &missing).unwrap();
         assert!(!run().status.success());

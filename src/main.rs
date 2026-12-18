@@ -229,7 +229,7 @@ async fn main() -> anyhow::Result<()> {
                                         "text/html; charset=utf-8",
                                     ),
                                 ],
-                                mcp::pairing_page(&auth.principal, &secret, ttl),
+                                mcp::pairing_page(&secret, ttl),
                             )
                                 .into_response(),
                             None => (

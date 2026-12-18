@@ -18,6 +18,12 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
+// Only for log correlation, never for authentication or window lookup.
+fn session_fingerprint(session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    HEXLOWER.encode(&Sha256::digest(session.as_bytes())[..8])
+}
+
 const STEP_SECS: u64 = 30;
 const IDLE: Duration = Duration::from_secs(300);
 const HARD: Duration = Duration::from_secs(1800);
@@ -461,7 +467,7 @@ impl Auth {
                 "totp_rejected"
             }
         })?;
-        tracing::info!(host = %scope.host, session = %scope.session, "red window approved");
+        tracing::info!(host = %scope.host, session_fp = %session_fingerprint(&scope.session), "red window approved");
         store.windows.retain(|_, window| window.scope != scope);
         let response = serde_json::json!({
             "state": "active",
@@ -617,6 +623,12 @@ mod tests {
     use super::*;
 
     const KEY: &[u8] = b"12345678901234567890";
+
+    #[test]
+    fn session_fingerprint_is_short_stable_and_scoped() {
+        assert_eq!(session_fingerprint("abc"), "ba7816bf8f01cfea");
+        assert_ne!(session_fingerprint("client:abc"), session_fingerprint("mcp:abc"));
+    }
 
     fn seeded(startup_step: u64) -> Auth {
         Auth::from_secret(

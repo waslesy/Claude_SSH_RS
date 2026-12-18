@@ -1,10 +1,14 @@
 # Claude-SSH 配置示例。复制为 config.toml，或让 CLAUDE_SSH_CONFIG 指向它。
 listen = "127.0.0.1:8810"
 
-# 开启红窗需配置此表；网关须先验证客户端凭证，再覆盖 X-Claude-SSH-Principal。
+# 默认无状态 HTTP：每个客户端配置独立、持久的 X-Claude-SSH-Client-Instance（64 位十六进制）。
+# stateful_sessions = true # 可选；客户端须支持 SSE 并回传 Mcp-Session-Id。
+# run 的脚本和宿主命令均需 [auth]；仅后者需有效红窗。HTTP /mcp 直接校验 Bearer。
+# principal 是凭证，不是用户名！请在本地用 openssl rand -hex 32 生成，勿复用实例 ID。
+# 配对页与验证器使用固定标签 Claude-SSH。stdio 首次使用请先通过 HTTP 配对或预置种子。
 # [auth]
-# principal = "owner"
-# public_origin = "https://ssh.example.invalid"
+# principal = "<替换为独立随机凭证>"
+# public_origin = "http://127.0.0.1:8810" # 外部使用 HTTPS，不带路径及尾斜杠
 # totp_secret_file = "/absolute/path/totp.base32"  # 普通文件，0600；不是动态码
 
 [[hosts]]

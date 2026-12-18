@@ -582,7 +582,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "配对与红窗。action=setup 在本地生成一次性配对（只在电脑上的回环页面显示，10 分钟过期），返回 challenge 和本地链接，不返回种子。action=verify 带 challenge 时校验 6 位码并把种子原子写入 totp_secret_file、当场生效；不带 challenge 时用 host、summary、code 开该会话在该主机的红窗。窗口实际启动时续期 300 秒，自开窗起最多 1800 秒。"
+        description = "配对与红窗。action=setup 仅在 HTTP 模式生成一次性配对（10 分钟过期，建议仅在回环地址访问）；stdio 请先通过 HTTP 配对或预置种子。HTTP 返回 challenge 和链接，不返回种子。action=verify 带 challenge 时校验 6 位码并把种子原子写入 totp_secret_file、当场生效；不带 challenge 时用 host、summary、code 开该会话在该主机的红窗。窗口实际启动时续期 300 秒，自开窗起最多 1800 秒。"
     )]
     async fn totp(
         &self,
@@ -607,6 +607,9 @@ impl ClaudeSsh {
                     "state": "configured",
                     "hud": "TOTP 已配置；不会重新配对。如需更换，先删除种子文件并重启网关",
                 })));
+            }
+            if self.stdio {
+                return Err("stdio 不提供配对页面。请用相同配置启动 HTTP 模式完成配对，或预置 totp_secret_file，再重启 stdio。".into());
             }
             let (challenge, _) = auth.begin_pairing(&session).map_err(str::to_owned)?;
             let url = format!("{}/pair/{challenge}", auth.origin());
@@ -728,9 +731,9 @@ fn qr_svg(data: &str) -> Option<String> {
 
 /// Enrollment page for a pending pairing challenge. Served from loopback only and
 /// never cached; the seed appears only inside the QR code, never as text.
-pub(crate) fn pairing_page(principal: &str, secret: &str, ttl: u64) -> String {
+pub(crate) fn pairing_page(secret: &str, ttl: u64) -> String {
     let uri = format!(
-        "otpauth://totp/Claude-SSH:{principal}?secret={secret}&issuer=Claude-SSH&algorithm=SHA1&digits=6&period=30"
+        "otpauth://totp/Claude-SSH:Claude-SSH?secret={secret}&issuer=Claude-SSH&algorithm=SHA1&digits=6&period=30"
     );
     let qr = qr_svg(&uri).unwrap_or_default();
     format!(
@@ -742,25 +745,16 @@ pub(crate) fn pairing_page(principal: &str, secret: &str, ttl: u64) -> String {
             "padding:0 1rem;text-align:center}}svg{{max-width:100%;height:auto}}",
             "p.note{{color:#555;text-align:left}}</style>",
             "<h1>绑定验证器</h1>",
-            "<p>用验证器扫描下方二维码。账户 <code>{principal}</code>，签发方 Claude-SSH。</p>",
+            "<p>用验证器扫描下方二维码。账户 <code>Claude-SSH</code>，签发方 Claude-SSH。</p>",
             "<div>{qr}</div>",
             "<p class=\"note\">验证器类型：基于时间（TOTP）· SHA1 · 6 位 · 30 秒。",
             "本页不会被缓存，也不会写入日志；{ttl} 秒后过期，过期后重新运行 setup 即可。</p>",
             "<p class=\"note\">扫码后请在对话里回到 verify，输入验证器上显示的六位码完成绑定；",
             "在通过之前，网关不会保存任何种子。</p>"
         ),
-        principal = html_escape(principal),
         qr = qr,
         ttl = ttl,
     )
-}
-
-fn html_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -775,6 +769,42 @@ impl ServerHandler for ClaudeSsh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_label_never_needs_a_bearer_credential() {
+        let page = pairing_page("TESTSEED", 600);
+        assert!(page.contains("<code>Claude-SSH</code>"));
+        assert!(!page.contains("TESTSEED"));
+        let qr = qr_svg("otpauth://totp/Claude-SSH:Claude-SSH?secret=TESTSEED&issuer=Claude-SSH&algorithm=SHA1&digits=6&period=30").unwrap();
+        assert!(page.contains(&qr));
+    }
+
+    #[tokio::test]
+    async fn stdio_setup_explains_http_instead_of_issuing_a_link() {
+        let config = Arc::new(Config::default());
+        let auth = crate::auth::Auth::new(&crate::auth::AuthConfig {
+            principal: "test-only".into(),
+            public_origin: "http://127.0.0.1:8810".into(),
+            totp_secret_file: std::env::temp_dir().join(crate::auth::pending_id().unwrap()),
+        })
+        .unwrap();
+        let server = ClaudeSsh::new(
+            config.clone(),
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            Arc::new(crate::pool::Pool::new(&config).unwrap()),
+            Some(Arc::new(auth)),
+            Arc::new(crate::run::Admission::new(false)),
+            Arc::default(),
+            Arc::default(),
+            None,
+            true,
+        );
+        let request = serde_json::from_value(json!({"action":"setup"})).unwrap();
+        let Err(err) = server.totp(Parameters(request), Default::default()).await else {
+            panic!("stdio must not issue a pairing link");
+        };
+        assert!(err.contains("HTTP") && err.contains("totp_secret_file"));
+    }
 
     async fn hosts(args: Value) -> Result<Value, String> {
         let config = Arc::new(Config::default());
