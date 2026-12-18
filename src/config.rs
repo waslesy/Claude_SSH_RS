@@ -47,6 +47,8 @@ pub struct HostConfig {
 #[serde(deny_unknown_fields)]
 pub struct GreenScripts {
     pub root: String,
+    /// A pre-staged /source and optional /vendor inside the dedicated root.
+    pub project: Option<String>,
     #[serde(default)]
     pub logs: Vec<String>,
 }
@@ -66,6 +68,14 @@ impl GreenScripts {
             safe(&self.root),
             "green_scripts.root 须为独立的目标机绝对路径"
         );
+        if let Some(name) = &self.project {
+            anyhow::ensure!(
+                !name.is_empty()
+                    && name.len() <= 32
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+                "green_scripts.project 仅允许 1–32 位字母数字和连字符"
+            );
+        }
         let mut names = std::collections::HashSet::new();
         anyhow::ensure!(
             self.logs.len() <= 32
@@ -166,9 +176,34 @@ impl Config {
             }
             if let Some(profile) = &host.green_scripts {
                 profile.validate()?;
+                if profile.project.is_some() {
+                    anyhow::ensure!(
+                        host.ssh
+                            .as_ref()
+                            .and_then(|ssh| ssh.file_helper.as_ref())
+                            .is_some_and(|h| h.worker),
+                        "开发副本需要原生 Worker"
+                    );
+                }
             }
-            anyhow::ensure!(host.public_read_roots.len() <= 32 && host.public_read_roots.iter().all(|path| path.starts_with('/') && path.len() <= 4096 && path[1..].split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.chars().any(char::is_control))), "public_read_roots 必须为规范绝对目录，最多 32 项");
-            anyhow::ensure!(host.diagnostic_services.iter().all(|unit| crate::service::valid(unit)), "diagnostic_services 需要精确的 .service 名称");
+            anyhow::ensure!(
+                host.public_read_roots.len() <= 32
+                    && host
+                        .public_read_roots
+                        .iter()
+                        .all(|path| path.starts_with('/')
+                            && path.len() <= 4096
+                            && path[1..].split('/').all(|part| !part.is_empty()
+                                && !part.starts_with('.')
+                                && !part.chars().any(char::is_control))),
+                "public_read_roots 必须为规范绝对目录，最多 32 项"
+            );
+            anyhow::ensure!(
+                host.diagnostic_services
+                    .iter()
+                    .all(|unit| crate::service::valid(unit)),
+                "diagnostic_services 需要精确的 .service 名称"
+            );
             let alias = &host.alias;
             anyhow::ensure!(
                 !alias.is_empty()

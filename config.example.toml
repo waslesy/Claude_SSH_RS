@@ -27,6 +27,11 @@ alias = "bench-gamma"
 # [hosts.green_scripts]
 # root = "/opt/claude-ssh-readonly-root"
 # logs = ["/var/log/myapp/access.log"]
+# 可选开发副本，仅限配好原生 Worker、/source、工具链、离线 /vendor 的专用隔离根。
+# project = "demo-v1" # 1–32 位字母数字或连字符；源版本变化须换名。
+# 仅沙箱任务使用 $CLAUDE_WORK；由 systemd StateDirectory 隔离，停止后保留。
+# 首次执行 cp -R /source "$CLAUDE_WORK/copy"，此后 cd "$CLAUDE_WORK/copy" && cargo test --frozen
+# CARGO_TARGET_DIR 位于副本私有目录；不得包含凭证、部署钩子和宿主可写挂载。
 # 可选：紧接对应的 [[hosts]] 增加下列 SSH 子表。
 # [hosts.ssh]
 # address = "127.0.0.1"

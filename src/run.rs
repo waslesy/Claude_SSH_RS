@@ -208,6 +208,9 @@ pub async fn execute(
         }
     }
 
+    if session.is_empty() && sandbox.is_some_and(|p| p.project.is_some()) {
+        return Ok(blocked(host, "client_identity_required"));
+    }
     let reserve = Duration::from_millis(RETURN_MARGIN_MS);
     let setup_deadline = task.deadline - reserve;
     let _slot = tokio::select! {biased;
@@ -238,7 +241,7 @@ pub async fn execute(
     // across HTTP disconnects; its RuntimeMaxSec includes the worker's stdin wait.
     let (preflight, isolation) = sandbox.map_or_else(
         || (String::new(), format!("--uid={}", config.user)),
-        sandbox_options,
+        |p| sandbox_options(p, session, host),
     );
     let worker = if let Some(h) = config.file_helper.as_ref().filter(|h| h.worker) {
         // Installed at the same trusted absolute path inside RootDirectory.
@@ -422,7 +425,7 @@ pub async fn execute(
     Ok(response)
 }
 
-fn sandbox_options(profile: &GreenScripts) -> (String, String) {
+fn sandbox_options(profile: &GreenScripts, session: &str, host: &str) -> (String, String) {
     use std::fmt::Write as _;
     // Paths come exclusively from validated operator configuration. Never mount directories
     // containing both logs and secrets. Reject symlinks and non-regular files at the source.
@@ -442,6 +445,15 @@ fn sandbox_options(profile: &GreenScripts) -> (String, String) {
         ),
         profile.root
     );
+    if let Some(project) = &profile.project {
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(format!("{host}\0{session}\0{}", profile.root));
+        let scope = format!(
+            "claude-ssh-{project}-{}",
+            data_encoding::HEXLOWER.encode(&key[..16])
+        );
+        write!(opts," --property=StateDirectory={scope} --property=StateDirectoryMode=0700 --setenv=CLAUDE_WORK=/var/lib/{scope} --setenv=CARGO_TARGET_DIR=/var/lib/{scope}/target --setenv=CARGO_HOME=/tmp/cargo --setenv=CARGO_NET_OFFLINE=true --setenv=CARGO_BUILD_JOBS=1").unwrap();
+    }
     if !profile.logs.is_empty() {
         preflight.push_str("set --; ");
         for log in &profile.logs {
@@ -600,6 +612,25 @@ mod tests {
         assert!(!text.contains('�'));
     }
     #[test]
+    fn project_directory_scoped_to_host_and_session() {
+        let mut p = GreenScripts {
+            root: "/srv/isolated".into(),
+            project: Some("demo".into()),
+            logs: vec![],
+        };
+        let a = sandbox_options(&p, "session-a", "h").1;
+        assert!(
+            a.contains("StateDirectory=claude-ssh-demo-")
+                && a.contains("CARGO_NET_OFFLINE=true")
+                && !a.contains("session-a")
+        );
+        assert_eq!(a, sandbox_options(&p, "session-a", "h").1);
+        assert_ne!(a, sandbox_options(&p, "session-b", "h").1);
+        assert_ne!(a, sandbox_options(&p, "session-a", "other").1);
+        p.project = None;
+        assert!(!sandbox_options(&p, "s", "h").1.contains("StateDirectory="));
+    }
+    #[test]
     fn sandbox_optional_mounts_only_include_present_regular_files() {
         use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(crate::auth::pending_id().unwrap());
@@ -609,9 +640,10 @@ mod tests {
         std::fs::write(&log, b"ok").unwrap();
         let profile = GreenScripts {
             root: "/srv/sandbox".into(),
+            project: None,
             logs: vec![log.display().to_string(), missing.display().to_string()],
         };
-        let (check, opts) = sandbox_options(&profile);
+        let (check, opts) = sandbox_options(&profile, "s", "h");
         let run = || {
             std::process::Command::new("/bin/sh")
                 .arg("-c")

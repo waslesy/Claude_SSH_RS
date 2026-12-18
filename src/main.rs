@@ -158,7 +158,7 @@ async fn main() -> anyhow::Result<()> {
                         tracing::info!(
                             method = req.headers().get("mcp-method").and_then(|v| v.to_str().ok()).unwrap_or("-"),
                             protocol = req.headers().get("mcp-protocol-version").and_then(|v| v.to_str().ok()).unwrap_or("-"),
-                            session = if session.is_empty() { "none" } else { session.as_str() },
+                            session_present = !session.is_empty(),
                             "mcp request"
                         );
                     }

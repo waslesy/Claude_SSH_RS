@@ -63,6 +63,17 @@ fn verify(sandbox: bool) -> Result<()> {
     for p in ["/", "/run", "/dev/shm", "/sys/fs/cgroup"] {
         readonly(Path::new(p))?;
     }
+    if let Some(work) = std::env::var_os("CLAUDE_WORK") {
+        let work = Path::new(&work);
+        ensure!(sys::symlink_metadata("/source")?.is_dir());
+        readonly(Path::new("/source"))?;
+        if Path::new("/vendor").try_exists()? {
+            readonly(Path::new("/vendor"))?;
+        }
+        let flags = fs::statvfs(work)?.f_flag;
+        ensure!(!flags.intersects(fs::StatVfsMountFlags::RDONLY | fs::StatVfsMountFlags::NOEXEC));
+        fs::access(work, fs::Access::WRITE_OK | fs::Access::EXEC_OK)?;
+    }
     match sys::symlink_metadata("/logs") {
         Ok(m) => {
             ensure!(m.is_dir());
