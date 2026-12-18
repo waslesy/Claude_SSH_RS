@@ -189,6 +189,7 @@ impl ClaudeSsh {
         )
         .await?;
         let red = auth.remaining(&session, &q.host);
+        result["sandbox"] = host.green_scripts.is_some().into();
         result["red"] = red.into();
         Ok(Json(result))
     }
@@ -462,7 +463,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "列出主机，以及本地是否已连接、红窗剩余秒数。指定 host 时建立或复用 SSH 连接并实时采样系统与资源用量；不指定则不建任何连接。"
+        description = "列出主机，以及本地连接状态、是否配置沙箱、红窗剩余秒数。指定 host 时建立或复用 SSH 连接并实时采样系统与资源用量；不指定则不建任何连接。"
     )]
     async fn hosts(
         &self,
@@ -491,6 +492,7 @@ impl ClaudeSsh {
                 .auth
                 .as_ref()
                 .map_or(0, |a| a.remaining(&session, &host.alias));
+            entry["sandbox"] = host.green_scripts.is_some().into();
             entry["red"] = red.into();
             hosts.push(entry);
         }
