@@ -422,7 +422,7 @@ impl ClaudeSsh {
     }
 
     #[tool(
-        description = "在目标主机上工作。长任务用 start + job_id，随后同 ID status 查询或 cancel 请求取消；结果不明请勿自动重跑。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 精确替换（UTF-8 文件≤1 MiB，old+new 合计≤8192 字节），仅 editable_files 内普通文件免红窗；其他编辑和敏感读取需要红窗。默认超时 30 秒，范围 3–300 秒。"
+        description = "在目标主机上工作。exec 和 start 均限 1 核 CPU 配额、256 MiB 内存、禁用 swap，红窗也不放宽。重型编译先用 hosts 指定主机查看资源余量，按余量选择构建配额，再在红窗内用 argv 启动目标机上已配置的独立构建服务并跟踪日志。限额内的后台任务用 start + job_id，随后同 ID status 查询或 cancel 请求取消；结果不明请勿自动重跑。action=diagnose + service 按需查询授权服务的当前状态、本次开机历史失败、自动重启计数、内存上限及日志可见性；action=exec 执行字面量 argv（程序名在第一个元素，需红窗），或配合 language+source 在只读沙箱里跑脚本（无需红窗）；action=read 读取远端 UTF-8 文件（给出 sha256 以便后续编辑），或只给 output_id 续读上次 run 留存的输出；action=edit 用 sha256+old+new 精确替换（UTF-8 文件≤1 MiB，old+new 合计≤8192 字节），仅 editable_files 内普通文件免红窗；其他编辑和敏感读取需要红窗。默认超时 30 秒，范围 3–300 秒。"
     )]
     async fn run(
         &self,

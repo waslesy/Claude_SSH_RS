@@ -341,6 +341,21 @@ system_info = true
 - 文本分页按字节计，按返回的 `next_offset` 续读。编辑前从偏移 0 读取最新 SHA-256；文件须为 UTF-8 普通文件且不超过 1 MiB，`old` 唯一命中，`old` 与 `new` 合计不超过 8192 字节。摘要过期时重新读取，不要盲目重试。
 - 后台任务 ID 使用 1–64 位字母、数字、点、下划线或连字符，在同一主机和会话内查询。终态保留 10 分钟，网关重启后丢失。连接中断、结果不明时先查状态或目标机实际结果，不要自动重复执行有副作用的命令。
 
+### 用服务器空余资源构建
+
+`run` 的 `exec` 和 `start` 共享同一套资源限制。直接运行的编译器和子进程合计受 256 MiB 上限约束，转后台或开红窗都不会提高上限。重型编译可通过 `run` 调度目标机上的独立构建服务，让编译器使用该服务自己的资源配额。
+
+1. 调用 `hosts`，传入 `{"host":"demo"}` 查看负载和可用内存。给系统和常驻服务预留余量，据此选择构建服务的内存上限、CPU 配额和编译并行度。资源不足时推迟构建。
+2. 假设目标机已配置 `myapp-build.service`，由普通构建用户在项目目录执行一次 `cargo build --release -j 1`，并已设置合适的资源上限。确认 SSH 账户有权启动该服务，开启红窗后依次调用 `run`，每行一次。
+
+```jsonl
+{"host":"demo","argv":["systemctl","start","--no-block","myapp-build.service"]}
+{"host":"demo","argv":["systemctl","show","myapp-build.service","-p","ActiveState,SubState,Result,ExecMainStatus"]}
+{"host":"demo","argv":["journalctl","-u","myapp-build.service","-b","-n","50","--no-pager"]}
+```
+
+`--no-block` 返回成功只说明启动请求已提交。通过服务状态和本次日志确认构建结束，再核对产物。独立服务由目标机的 systemd 管理，`run` 的 `status` 和 `cancel` 只管理网关的后台任务。
+
 ## 8. 文件传输
 
 HTTP 下调用 `transfer`，`path` 为目标机绝对路径：
