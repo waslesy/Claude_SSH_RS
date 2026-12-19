@@ -4,6 +4,8 @@ Claude-SSH 是一个**面向个人使用的服务器运维网关**。和旧版�
 
 这是从零重写的 Rust 项目，不是[旧版 TypeScript 项目](https://github.com/waslesy/Claude-SSH)的原地升级。不要沿用旧版的命令分级、黄色授权或配置文件。
 
+**[下载 Linux 预编译包](https://github.com/waslesy/Claude_SSH_RS/releases/latest)** · AMD64 / ARM64，无需 Cargo。
+
 **第一次部署？** 先按 [1](#1-部署前先分清三端) 到 [4](#4-连接-mcp-客户端) 接通一台主机，用 `hosts` 验证。再按需启用 [TOTP](#5-totp-配对与红窗)、[沙箱](#6-在目标机安装只读沙箱) 和 [文件传输](#8-文件传输)。遇到问题见 [排错表](#9-排错表)。
 
 ## 目录
@@ -54,7 +56,7 @@ Shell 的管道、转义、解释器和项目脚本可以组合出大量等价�
 
 | 位置 | 要求 |
 |---|---|
-| 构建机 | Linux、Rust 1.88+、Cargo；推荐 Linux x86_64。二进制须与各自运行环境的架构、libc 兼容 |
+| 构建机（仅源码构建） | Linux、Rust 1.88+、Cargo；推荐 Linux x86_64。二进制须与各自运行环境的架构、libc 兼容 |
 | 网关 | Linux、OpenSSH 客户端；能以密钥非交互登录目标机；妥善保管配置、私钥和 TOTP 种子 |
 | 每台 SSH 目标机 | OpenSSH 服务、原生 helper、`/proc`、`sha256sum`、支持 `openat2` 的内核 |
 | 执行 `argv` 或沙箱脚本 | 目标机运行 systemd 系统管理器，目标基线为 255+，cgroup v2 有 CPU、内存和 swap 控制器。SSH 账户必须能非交互调用系统级 `/usr/bin/systemd-run` |
@@ -87,6 +89,21 @@ polkit.addRule(function(action, subject) {
 
 ## 2. 构建与安装
 
+### 方式 A：下载发行包（推荐，无需 Rust 或 Cargo）
+
+在网关和目标机分别运行 `uname -m`：`x86_64` 选 `amd64`，`aarch64` 选 `arm64`。如果架构不同，分别下载对应包。到 [最新 Release](https://github.com/waslesy/Claude_SSH_RS/releases/latest) 的 **Assets** 下载对应的 `.tar.gz` 和 `SHA256SUMS`，不要选 GitHub 自动生成的 Source code。
+
+在只放本次下载文件的目录执行（以 AMD64 为例，版本号按下载文件调整）：
+
+```bash
+pkg=claude-ssh-v0.1.0-linux-amd64
+grep -F "  $pkg.tar.gz" SHA256SUMS | sha256sum -c - && tar -xzf "$pkg.tar.gz" && cd "$pkg"
+```
+
+确认校验显示 `OK` 且已进入解压目录。两个程序均为 Linux musl 静态构建，仍需第 1 节列出的运行环境。跳到下方「安装与校验」，无需执行 Cargo 命令。
+
+### 方式 B：从源码构建（开发者）
+
 在仓库根目录执行，两份 Cargo 清单分别构建：
 
 ```bash
@@ -100,6 +117,14 @@ cargo build --release --locked --manifest-path file-helper/Cargo.toml
 |---|---|
 | `target/release/claude-ssh` | 网关，例如 `/usr/local/bin/claude-ssh` |
 | `file-helper/target/release/claude-file-helper` | **每台目标机**，例如 `/usr/local/libexec/claude-file-helper` |
+
+### 安装与校验
+
+在网关上执行（当前目录已有 `claude-ssh`）：
+
+```bash
+sudo install -D -m 0755 ./claude-ssh /usr/local/bin/claude-ssh
+```
 
 将产物复制到对应机器后，在目标机上执行（假设当前目录已有 `claude-file-helper`）：
 

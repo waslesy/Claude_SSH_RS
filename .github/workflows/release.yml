@@ -1,0 +1,77 @@
+name: Linux release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up native musl target
+        run: |
+          rustup default stable
+          rustup target add "$TARGET"
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+      - name: Build and test both binaries
+        run: |
+          for manifest in Cargo.toml file-helper/Cargo.toml; do
+            cargo build --locked --release --target "$TARGET" --manifest-path "$manifest"
+            cargo test --locked --release --target "$TARGET" --manifest-path "$manifest"
+          done
+      - name: Package verified static executables
+        run: |
+          version="snapshot-${GITHUB_SHA:0:12}"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then version=$GITHUB_REF_NAME; fi
+          dir="claude-ssh-$version-linux-$ARCH"
+          mkdir "$dir"
+          install -m755 "target/$TARGET/release/claude-ssh" "file-helper/target/$TARGET/release/claude-file-helper" "$dir/"
+          for bin in "$dir"/*; do
+            file "$bin" | grep -E 'statically linked|static-pie linked'
+          done
+          cp -r config.example.toml sandbox examples LICENSE readme.md "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: '*.tar.gz'
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - name: Publish both archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum "claude-ssh-$GITHUB_REF_NAME-linux-"{amd64,arm64}.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Claude-SSH $GITHUB_REF_NAME" --generate-notes \
+            --notes 'Linux: x86_64 → amd64, aarch64 → arm64. 下载对应 tar.gz 和 SHA256SUMS，按包内 readme.md 第 2 节安装，无需 Cargo。' \
+            *.tar.gz SHA256SUMS
